@@ -1,0 +1,27 @@
+{
+  "dataset": "DeepCrack",
+  "split": "test",
+  "model": "student",
+  "checkpoint": "runs\\v2_student_exp3_deepcrack_distill\\best.pth",
+  "images": 237,
+  "threshold": 0.5,
+  "metrics": {
+    "acc": 0.9820141369783362,
+    "precision": 0.8773127292076011,
+    "recall": 0.6794079491557697,
+    "f1": 0.7657805438247401,
+    "iou": 0.6204574232781249,
+    "dice": 0.6817737890698236,
+    "iou_img": 0.5562134950975829
+  },
+  "visualizations": [
+    "0000_111212-1.png",
+    "0001_11125-1.png",
+    "0002_11125-2.png",
+    "0003_11125-3.png",
+    "0004_11129.png",
+    "0005_11142-1.png",
+    "0006_11142-2.png",
+    "0007_11169-1.png"
+  ]
+}
