@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from modules import patch_embedding, position_embedding, swin_transformer, duc, conv_block, affm, lam, fusion_heads
+from modules import patch_embedding, position_embedding, swin_transformer, duc, conv_block, affm, lam
 
 class LACTNet(nn.Module):
     def __init__(self, in_ch=3, num_classes=1):
@@ -36,32 +36,13 @@ class LACTNet(nn.Module):
         self.affm3 = affm.AFFM(256, 256)
         self.affm4 = affm.AFFM(512, 512)
 
-        # ---------- Decoder (Upblocks D1..D4) ----------
+        # ---------- Decoder (Upblocks D1..D3) ----------
         self.d1 = duc.DUC(512, 256, 256)
         self.d2 = duc.DUC(256, 128, 128)
         self.d3 = duc.DUC(128, 64, 64)
-        self.d4 = duc.DUC(64, 32, 32)
-
         # ---------- LAMs ----------
-        self.lam3 = lam.LAM(128)
-        self.lam2 = lam.LAM(64)
-
-        # ---------- final head: 128 -> 256, then 1x1 conv ----------
-        self.main_sem = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
-            nn.Conv2d(32, num_classes, 1))
-        self.main_bnd = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
-            nn.Conv2d(32, 1, 1))
-
-        # side heads (RM-1/8, RM-1/16, RM-1/32)
-        self.side8  = fusion_heads.SideHead(128, num_classes)
-        self.side16 = fusion_heads.SideHead(256, num_classes)
-        self.side32 = fusion_heads.SideHead(512, num_classes)
-
-        # fusion heads (main + 3 side maps are concatenated)
-        self.sem_fusion = fusion_heads.FusionHead(4 * num_classes, num_classes)
-        self.bnd_fusion = fusion_heads.FusionHead(4, 1)
+        self.lam3 = lam.LAM(128, num_classes)
+        self.lam2 = lam.LAM(64, num_classes)
 
     def forward(self, x, gts=None):
         # Swin stages use BHWC, while convolutions and fusion use BCHW.
@@ -93,39 +74,20 @@ class LACTNet(nn.Module):
         d2, l3 = self.lam3(d2)
         d3 = self.d3(d2, f1)
         d3, l2 = self.lam2(d3)
-        d4 = self.d4(d3, c1)
+        logits = F.interpolate(
+            l2, size=x.shape[-2:], mode="bilinear", align_corners=False
+        )
 
-        size = x.shape[-2:]
-        up = lambda t: F.interpolate(t, size=size, mode="bilinear", align_corners=False)
-
-        main_sem, main_bnd = self.main_sem(d4), self.main_bnd(d4)
-        s8_sem,  s8_bnd  = self.side8(d2)     # d2 is already post-lam3 here
-        s16_sem, s16_bnd = self.side16(d1)
-        s32_sem, s32_bnd = self.side32(f4)
-
-        pred_semantic = self.sem_fusion(torch.cat(
-            [main_sem, up(s8_sem), up(s16_sem), up(s32_sem)], dim=1))
-        pred_boundary = self.bnd_fusion(torch.cat(
-            [main_bnd, up(s8_bnd), up(s16_bnd), up(s32_bnd)], dim=1))
-
-        supervision_loss = 0.0
-        if gts is not None and len(gts) >= 2:
-            aux_logits = [l2, l3]
-            aux_targets = []
-            for target, logit in zip(gts[:2], aux_logits):
-                target = target.to(logit.device, dtype=logit.dtype)
-                if target.shape[-2:] != logit.shape[-2:]:
-                    target = F.interpolate(target, size=logit.shape[-2:], mode="nearest")
-                aux_targets.append(target)
-            supervision_loss = (
-                F.binary_cross_entropy_with_logits(aux_logits[0].squeeze(1), aux_targets[0].squeeze(1).float())
-                + F.binary_cross_entropy_with_logits(aux_logits[1].squeeze(1), aux_targets[1].squeeze(1).float())
-            ) / 2.0
+        auxiliary_loss = logits.new_zeros(())
+        if gts is not None and len(gts) > 0:
+            target = gts[0].to(l3.device, dtype=l3.dtype)
+            if target.shape[-2:] != l3.shape[-2:]:
+                target = F.interpolate(target, size=l3.shape[-2:], mode="nearest")
+            auxiliary_loss = F.binary_cross_entropy_with_logits(
+                l3.squeeze(1), target.squeeze(1).float()
+            )
 
         return {
-            "pred_semantic": pred_semantic,
-            "pred_boundary": pred_boundary,
-            "side_semantic": [main_sem, up(s8_sem), up(s16_sem), up(s32_sem)],
-            "side_boundary": [main_bnd, up(s8_bnd), up(s16_bnd), up(s32_bnd)],
-            "supervision_loss": supervision_loss,
+            "logits": logits,
+            "auxiliary_loss": auxiliary_loss,
         }

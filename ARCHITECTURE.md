@@ -9,23 +9,16 @@ parameter counts were measured, not estimated.
 
 ## 1. What the model does
 
-Both networks perform **binary semantic segmentation of concrete-surface defects**
-plus **boundary regression**, on 256×256 RGB tiles.
+Both networks perform **binary segmentation of surface defects** on 256×256 RGB
+tiles. The decoder ends at the second LAM; its logits are the model prediction.
 
 | Output | Shape | Meaning |
 | --- | --- | --- |
-| `pred_semantic` | (B, 1, 256, 256) | raw logits, defect (1) vs. background (0) |
-| `pred_boundary` | (B, 1, 256, 256) | raw logits, defect edge vs. not |
+| `logits` | (B, 1, 256, 256) | raw defect-vs-background logits |
+| `auxiliary_loss` | scalar | LAM3 deep-supervision loss when targets are passed |
 
-The two heads are complementary. The semantic head answers *where is the defect*;
-the boundary head answers *exactly where its edge is*. For thin, low-contrast
-structures like cracks and pitting the edge is what carries the usable signal,
-which is why the boundary branch is not merely an auxiliary task but a
-first-class output that is fused into the semantic prediction.
-
-Both outputs are **logits, not probabilities**. The sigmoid is applied inside
-the loss wrappers (`modules/total_loss.py`) and at evaluation time, never in the
-model itself.
+The model has one output tensor. These are **logits, not probabilities**; the
+sigmoid is applied by the loss wrapper and during evaluation.
 
 ---
 
@@ -37,17 +30,13 @@ model itself.
 | Class | `LACTNet` | `LACTNet` |
 | Encoder | Swin Transformer branch **+** Conv branch | Conv branch only |
 | Skip connections | AFFM-fused features | raw Conv features |
-| Parameters | 24.802 M | 14.685 M (−40.8 %) |
-| FLOPs @256² | 22.115 G | 17.260 G (−22.0 %) |
-| Throughput @256², CUDA, bs=1 | 33.65 img/s | 54.39 img/s (+61.6 %) |
+| Decoder | DUC ×3, ending at LAM2 | DUC ×3, ending at LAM2 |
+| Parameters | 24.673 M | 14.556 M |
+| FLOPs @256² | 18.449 G | 13.594 G |
 
-The student is **not** a pruned or quantised teacher. It is a separately
-defined architecture that keeps the Conv encoder and the whole decoder but
-drops the transformer branch and the fusion modules. The teacher is the more
-accurate, more expensive model; the student is the deployable one; knowledge
-distillation is what transfers the teacher's dark-room knowledge to it.
-
-Measured with `python model_complexity.py --model all --device cuda --batch-size 1`.
+The student is a separately defined convolutional model. The teacher adds a
+Swin Transformer encoder and AFFM feature fusion; both use the same LAM output
+and can participate in single-output knowledge distillation.
 
 ---
 
@@ -87,19 +76,8 @@ input (B,3,256,256)
    d2(d1, f2)  → (B,128, 32, 32)                 │
    lam3(d2)    → (B,128, 32, 32) + aux logits l3  │
    d3(d2, f1)  → (B, 64, 64, 64)                 │
-   lam2(d3)    → (B, 64, 64, 64) + aux logits l2  │
-   d4(d3, c1)  → (B, 32,128,128)                 │
-                                                 │
-   HEADS
-   main_sem/main_bnd   d4 → ↑2 → 1×1 conv          │  (B,1,256,256)
-   side8   on d2  (1/8)                           │  (B,1, 32, 32)
-   side16  on d1  (1/16)                          │  (B,1, 16, 16)
-   side32  on f4  (1/32)                          │  (B,1,  8,  8)
-        │
-        └──► concat all four (upsampled to 256) → FusionHead (deformable conv)
-                        │
-                        ├─► pred_semantic (B,1,256,256)
-                        └─► pred_boundary (B,1,256,256)
+   lam2(d3)    → logits l2 (B,1,64,64)             │
+   interpolate l2 to input size → logits (B,1,256,256)
 ```
 
 ### 3.2 Student
@@ -108,11 +86,9 @@ Identical from the Conv branch down. The differences:
 
 - no `patch_embed`, `pos_embed`, `swin1..4`, `swin_down1..3`
 - no `affm1..4`; the skip features are the raw Conv outputs
-  (`d1(c5,c4)`, `d2(d1,c3)`, `d3(d2,c2)`, `d4(d3,c1)`)
-- `side32` reads `c5` instead of `f4` — same shape (B,512,8,8), same channel count
+  (`d1(c5,c4)`, `d2(d1,c3)`, `d3(d2,c2)`)
 
-Everything else — DUC decoder, LAMs, heads, fusion, losses, distillation — is
-identical between the two.
+The output is the upsampled LAM2 logits in both models.
 
 ---
 
@@ -204,8 +180,8 @@ aggregate context at several scales without extra pooling.
 
 A DUC unit is `PSU → concat with the skip → ResidualBlock`.
 
-**Cost:** the four DUC units total 9.593 M parameters, 38.7 % of the teacher
-and 65.3 % of the student. The decoder is the single largest cost in the
+**Cost:** the three DUC units total 9.480 M parameters, 38.4 % of the teacher
+and 65.1 % of the student. The decoder is the single largest cost in the
 network, and it is the part the student keeps in full.
 
 ### 4.6 LAM — label-aware module
@@ -225,35 +201,15 @@ the next stage. This focuses the network's capacity on the target and
 suppresses background clutter — and it returns the logits so the coarse mask
 can be supervised directly.
 
-The two LAM outputs `l2` (1/4 resolution, 64×64) and `l3` (1/8 resolution,
-32×32) are used as **deep supervision** targets (see §6).
+The LAM2 output `l2` (1/4 resolution, 64×64) is upsampled and used as the
+primary prediction. LAM3's `l3` (1/8 resolution, 32×32) is used for auxiliary
+deep supervision (see §6).
 
-### 4.7 Heads and fusion
+### 4.7 Prediction
 
-**`main_sem` / `main_bnd`** — 2× bilinear upsampling followed by a 1×1
-convolution, producing full-resolution maps.
-
-**`SideHead` ×3** (`modules/fusion_heads.py`) — one per scale, each predicting
-a semantic map and a boundary map. These are the RM-1/8, RM-1/16 and RM-1/32
-outputs. Deep supervision on multiple scales makes the decoder features
-discriminative at every resolution, not just at the end.
-
-**`FusionHead`** — the final combiner:
-
-```
-concat 4 maps → 3×3 Conv → BN → ReLU → DeformBlock → 1×1 Conv
-```
-
-`DeformBlock` is a modulated deformable convolution (DCNv2-style): a 3×3
-convolution predicts 18 offset channels (2 offsets × 9 kernel positions) and
-9 modulation masks, and the convolution samples from learned, input-dependent
-positions. That lets the fusion step gather features from a shifted,
-input-dependent neighbourhood, which suits elongated structures that a fixed
-3×3 kernel would smear.
-
-Both fusion heads run on the same concatenated stack — 4 channels for the
-boundary maps, `4 × num_classes` for the semantic ones — and produce the two
-final predictions.
+The network ends at LAM2. Its 1×1 projection produces `l2`, which is bilinearly
+upsampled to the input resolution and returned as `logits`. There are no
+separate main, side, semantic, boundary, or fusion heads.
 
 ---
 
@@ -284,19 +240,15 @@ why distillation is needed to recover some of the teacher's context awareness.
 `train.py`. One batch of `(image, mask)` goes through:
 
 ```
-loss =   L_sem(pred_semantic, mask)                      # dice+bce or focal+dice
-      + 0.5 · L_bnd(pred_boundary, boundary)             # dice+bce or focal+dice
-      + 0.5 · L_aux(supervision_loss)                    # deep supervision on l2, l3
+loss =   L(logits, mask)                                 # dice+bce or focal+dice
+      + 0.5 · L_aux(l3, mask)                            # LAM3 deep supervision
       +  kd_w · L_KD(student, teacher)                   # distillation only
 ```
 
-- **Boundary ground truth** is derived from the mask on the fly
-  (`make_boundary`): `dilate(mask) − erode(mask)` with a 3×3 max-pool, i.e.
-  the one-pixel outline of the defect.
-- **Deep supervision** compares the LAM logits `l2` (64×64) and `l3` (32×32)
-  against the mask downsampled to their resolution with nearest-neighbour
-  interpolation, using binary cross-entropy.
-- **Loss weights** `--bnd_w` (0.5), `--aux_w` (0.5), `--kd_w` (1.0) are all
+- **Deep supervision** compares LAM3's `l3` (32×32) against the mask downsampled
+  to its resolution with nearest-neighbour interpolation, using binary
+  cross-entropy. The primary loss supervises LAM2's upsampled logits.
+- **Loss weights** `--aux_w` (0.5) and `--kd_w` (1.0) are
   command-line arguments. The available losses are `dice_bce`, `dice_focal` and
   `tversky_focal` (`modules/total_loss.py`), all binary.
 
@@ -314,8 +266,7 @@ def distillation_loss(student_logits, teacher_logits, temperature):
     return KL(student || teacher) · T²
 ```
 
-Both the semantic and the boundary map are distilled, so the teacher supervises
-both tasks.
+The student and teacher's single `logits` output is distilled.
 
 Three things to keep in mind:
 
@@ -347,28 +298,28 @@ have to be read with that in mind.
 
 ## 9. Parameter breakdown
 
-Measured on the actual models:
+Measured on the actual models with
+`python model_complexity.py --model all --device cpu --warmup 0 --iterations 1`:
 
-**Teacher — 24.802 M**
+**Teacher — 24.673 M**
 
 | Component | Parameters | Share |
 | --- | ---: | ---: |
-| Swin branch (patch embed, pos embed, 4 SwinBlocks, 3 downsamplers) | 9.356 M | 37.7 % |
-| Decoder (4 × DUC) | 9.593 M | 38.7 % |
-| Conv branch (conv1–conv5) | 5.077 M | 20.5 % |
+| Encoder (Swin + Conv branches) | 14.433 M | 58.5 % |
+| Decoder (3 × DUC) | 9.480 M | 38.4 % |
 | AFFM ×4 | 0.761 M | 3.1 % |
-| Heads (main, side, fusion) | 0.016 M | 0.1 % |
+| LAM ×2 | <0.001 M | <0.1 % |
 
-**Student — 14.685 M**
+**Student — 14.556 M**
 
 | Component | Parameters | Share |
 | --- | ---: | ---: |
-| Decoder (4 × DUC) | 9.593 M | 65.3 % |
-| Conv branch (conv1–conv5) | 5.077 M | 34.6 % |
-| Heads (main, side, fusion) | 0.016 M | 0.1 % |
+| Decoder (3 × DUC) | 9.480 M | 65.1 % |
+| Conv encoder | 5.077 M | 34.9 % |
+| LAM ×2 | <0.001 M | <0.1 % |
 
-The Swin branch and the AFFMs together account for 10.117 M parameters — the
-entire gap between the two models.
+The teacher's Swin branch and AFFMs account for the difference between the
+teacher and student parameter counts.
 
 ---
 
@@ -388,10 +339,9 @@ entire gap between the two models.
 | `modules/psu_module.py` | `PSU` (pixel-shuffle upsampling) |
 | `modules/residual_block.py` | `SEBlock`, `ResidualBlock` |
 | `modules/lam.py` | `LAM` (label-aware module) |
-| `modules/fusion_heads.py` | `SideHead`, `FusionHead`, `DeformBlock` |
 | `modules/total_loss.py` | Dice / Focal / Tversky losses, `build_loss` |
 | `modules/metrics.py` | `EvalMetrics` |
-| `train.py` | training loop, distillation loss, boundary GT |
+| `train.py` | training loop and single-output distillation loss |
 | `evaluate.py` | test-split evaluation and visualisation |
 | `model_complexity.py` | parameter / FLOP / FPS measurement |
 | `dataset.py` | `SegDataset` — image + mask pairs at 256×256 |
@@ -402,20 +352,16 @@ entire gap between the two models.
 
 ## 11. Limitations worth knowing before you extend this
 
-1. **The pipeline is binary even though the heads are not.** `LACTNet` takes a
-   `num_classes` argument and the semantic heads honour it, but every loss
-   (binary Dice/Focal/Tversky), the deep supervision (binary cross-entropy),
-   the distillation loss (Bernoulli KL) and `EvalMetrics` assume a single
-   foreground channel. Moving to multiple defect classes means changing all
-   four, not just the model.
+1. **The pipeline is binary.** The losses (Dice/Focal/Tversky), deep
+   supervision (binary cross-entropy), distillation loss (Bernoulli KL) and
+   `EvalMetrics` assume a single foreground channel. Moving to multiple defect
+   classes means updating all of them together.
 2. **The input resolution is fixed at 256×256** by the position embedding and
    the window sizes. Any larger-resolution experiment needs the position
    embedding interpolated and the Swin window scheme revisited.
-3. **The FLOPs figure excludes elementwise operations, normalisation,
-   interpolation and deformable-sampling overhead.** It is a conv-and-matmul
-   count, so it understates the true cost — especially for the teacher, whose
-   attention and deformable convolutions are both undercounted relative to a
-   plain conv net.
+3. **The FLOPs figure excludes elementwise operations, normalisation and
+   interpolation.** It is a conv-and-matmul count and therefore understates
+   actual runtime cost.
 4. **The window size is hard-coded to 7** in `SwinTransformerBlock`, while the
    stage resolutions are 64, 32, 16 and 8. The finest stage is effectively
    global attention; the coarsest is heavily padded.

@@ -17,13 +17,6 @@ from student_lactnet import LACTNet as StudentLACTNet
 from teacher_lactnet import LACTNet as TeacherLACTNet
 
 
-def make_boundary(mask, k=3):
-    """Boundary GT from the mask: dilation - erosion."""
-    dil = F.max_pool2d(mask, k, 1, k // 2)
-    ero = -F.max_pool2d(-mask, k, 1, k // 2)
-    return (dil - ero).clamp(0, 1)
-
-
 def distillation_loss(student_logits, teacher_logits, temperature):
     """Bernoulli KL distillation for binary segmentation logits."""
     student_logits = student_logits.float() / temperature
@@ -47,7 +40,7 @@ def evaluate(model, loader, device, progress_desc="Validation"):
     tp = fp = fn = 0
     for img, mask in tqdm(loader, desc=progress_desc, leave=False):
         img, mask = img.to(device), mask.to(device)
-        pred = torch.sigmoid(model(img)["pred_semantic"]) > 0.5
+        pred = torch.sigmoid(model(img)["logits"]) > 0.5
         m = mask > 0.5
         tp += (pred & m).sum().item()
         fp += (pred & ~m).sum().item()
@@ -102,8 +95,6 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--out", default="runs/exp1")
     parser.add_argument("--loss", default="dice_bce", choices=["dice_bce", "dice_focal"])
-    parser.add_argument("--bnd_loss", default="dice_bce", choices=["dice_bce", "dice_focal"])
-    parser.add_argument("--bnd_w", type=float, default=0.5)
     parser.add_argument("--aux_w", type=float, default=0.5)
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
@@ -173,8 +164,7 @@ def main():
         teacher.load_state_dict(teacher_state)
         teacher.eval()
 
-    sem_criterion = build_loss(args.loss)
-    bnd_criterion = build_loss(args.bnd_loss)
+    segmentation_criterion = build_loss(args.loss)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     scaler = torch.amp.GradScaler(enabled=(device == "cuda"))
@@ -191,26 +181,20 @@ def main():
         )
         for batch_index, (img, mask) in enumerate(train_progress, start=1):
             img, mask = img.to(device), mask.to(device)
-            bnd = make_boundary(mask)
 
             with torch.autocast(device_type="cuda", enabled=(device == "cuda")):
-                out = model(img, gts=[mask, mask])
+                out = model(img, gts=[mask])
                 supervised_loss = (
-                    sem_criterion(out["pred_semantic"], mask)
-                    + args.bnd_w * bnd_criterion(out["pred_boundary"], bnd)
-                    + args.aux_w * out["supervision_loss"]
+                    segmentation_criterion(out["logits"], mask)
+                    + args.aux_w * out["auxiliary_loss"]
                 )
                 kd_loss = torch.zeros((), device=device)
                 if teacher is not None:
                     with torch.no_grad():
                         teacher_out = teacher(img)
                     kd_loss = distillation_loss(
-                        out["pred_semantic"],
-                        teacher_out["pred_semantic"],
-                        args.kd_temperature,
-                    ) + distillation_loss(
-                        out["pred_boundary"],
-                        teacher_out["pred_boundary"],
+                        out["logits"],
+                        teacher_out["logits"],
                         args.kd_temperature,
                     )
                 loss = supervised_loss + args.kd_w * kd_loss

@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 
+from .dwsep_conv import DWSep
+
 
 class SEBlock(nn.Module):
     """Returns channel attention weights (b, c, 1, 1), NOT the scaled features."""
@@ -39,6 +41,43 @@ class ResidualBlock(nn.Module):
 
         self.shortcut = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels)
+        )
+
+        self.final_relu = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        identity = self.shortcut(x)
+
+        out = self.relu1(self.bn1(self.conv1(x)))
+        out = self.relu2(self.bn2(self.conv2(out)))
+        out = self.bn3(self.conv3(out))        # d=5 output (branch point)
+
+        attention = self.se_block(out)         # SE -> weights
+        out = out * attention                  # ⊗
+
+        out = out + identity                   # ⊕
+        return self.final_relu(out)
+
+class StuResidualBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, reduction=16):
+        super().__init__()
+
+        self.conv1 = DWSep(in_channels, out_channels)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu1 = nn.ReLU(inplace=True)
+
+        self.conv2 = DWSep(out_channels, out_channels)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.relu2 = nn.ReLU(inplace=True)
+
+        self.conv3 = DWSep(out_channels, out_channels)
+        self.bn3 = nn.BatchNorm2d(out_channels)
+
+        self.se_block = SEBlock(out_channels, reduction)
+
+        self.shortcut = nn.Sequential(
+            DWSep(in_channels, out_channels),
             nn.BatchNorm2d(out_channels)
         )
 

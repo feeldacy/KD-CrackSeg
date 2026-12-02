@@ -180,7 +180,7 @@ def main() -> None:
         for images, masks in test_loader:
             images = images.to(device)
             masks = masks.to(device)
-            logits = model(images)["pred_semantic"]
+            logits = model(images)["logits"]
             metrics.update(logits, masks)
             batch_end = sample_index + images.shape[0]
             if args.vis_dir is not None:

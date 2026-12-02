@@ -231,7 +231,7 @@ actually typed are NOT SAVED):
 python train.py --dataset DeepCrack --mode standard --epochs 100 --bs 8 --lr 1e-4 --val_ratio 0.2 --out runs/teacher_exp2_deepcrack
 
 # Teacher (CRACK500, Dice + Focal) — the dataset provides its own validation split
-python train.py --dataset Crack500 --mode standard --epochs 100 --bs 8 --lr 1e-4 --loss dice_focal --bnd_loss dice_focal --out runs/teacher_exp4_crack500_dicefocal
+python train.py --dataset Crack500 --mode standard --epochs 100 --bs 8 --lr 1e-4 --loss dice_focal --out runs/teacher_exp4_crack500_dicefocal
 
 # Student without distillation
 python train.py --dataset DeepCrack --mode student --epochs 100 --bs 8 --lr 1e-4 --val_ratio 0.2 --out runs/student_exp7_deepcrack

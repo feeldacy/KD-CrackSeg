@@ -154,6 +154,8 @@ python train.py --dataset DeepCrack --data_root D:/data --mode student --epochs 
 ```
 
 This trains the compact student model (`StudentLACTNet`) without distillation.
+Both models use the final LAM logits as their single full-resolution
+segmentation output; there is no separate semantic or boundary head.
 
 ### 3) Train the student model with knowledge distillation
 
@@ -179,8 +181,6 @@ This requires `--teacher_checkpoint` and uses a frozen teacher network for disti
 --lr LR                               Learning rate (default: 1e-4)
 --out OUT                             Output directory for checkpoints (default: runs/exp1)
 --loss {dice_bce,dice_focal}          Main segmentation loss
---bnd_loss {dice_bce,dice_focal}      Boundary loss
---bnd_w BND_W                         Boundary loss weight (default: 0.5)
 --aux_w AUX_W                         Auxiliary supervision weight (default: 0.5)
 --val_ratio VAL_RATIO                 Validation split ratio if dataset has no built-in val set
 --seed SEED                           Random seed (default: 0)
@@ -193,6 +193,9 @@ Each training run writes checkpoints to the chosen output directory:
 - `last.pth` - latest model weights and optimizer state
 - `best.pth` - best validation F1 checkpoint
 - `val_files.txt` - validation file list for the run
+
+Checkpoints from the previous model with semantic/boundary fusion heads are
+not compatible with this LAM-output architecture; train new checkpoints.
 
 The training script also performs validation each epoch and reports:
 
