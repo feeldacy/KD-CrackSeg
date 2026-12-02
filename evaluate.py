@@ -241,6 +241,14 @@ def main() -> None:
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"Saved metrics to {args.output}")
 
+        # The exact test images, so a held-out split can be audited later.
+        files_path = args.output.parent / "test_files.txt"
+        files_path.write_text(
+            "\n".join(str(pair[0].name) for pair in test_pairs) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Saved test file list to {files_path}")
+
 
 if __name__ == "__main__":
     main()

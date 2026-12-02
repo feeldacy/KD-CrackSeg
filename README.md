@@ -128,6 +128,108 @@ Details worth knowing:
 - The five classes are merged into one foreground channel, so the training run
   is a binary "defect vs. background" segmentation.
 
+### Registering any COCO-segmentation dataset
+
+The `prepare:` block is what makes a Roboflow COCO-segmentation export usable
+without any manual step. To add one:
+
+```yaml
+MyDataset:
+  <<: *defaults
+  root: E:/my-dataset
+  mask_ext: .png
+  img_dir:
+    train: train
+    val: valid
+    test: test
+  mask_dir:
+    train: masks/train
+    val: masks/val
+    test: masks/test
+  prepare:
+    kind: coco_segmentation
+    annotation: _annotations.coco.json
+    label_dir: labels/{split}
+    size: 256
+    supersample: 4
+    coverage_threshold: 25
+    skip_negatives: true
+```
+
+What each part has to satisfy:
+
+- **`img_dir`** — the folder holding the images of that split. The
+  `_annotations.coco.json` must sit **in the same folder** as the images it
+  describes, because that is where `data/registry.py` looks for it.
+- **`mask_dir`** — where the generated masks go. Any path under the root works;
+  it does not have to exist yet, it is created on first use.
+- **`annotation`** — the name of the annotation file inside each `img_dir`.
+- **`label_dir`** — optional, per-class label maps for a future multi-class
+  run. `{split}` is replaced by the split name.
+- **`size`** — the resolution the masks are rasterised at. It must match the
+  resolution the model expects (256 for LACTNet).
+- **`supersample`** / **`coverage_threshold`** — how the polygons are
+  rasterised; see the Concrete section above for the measurements.
+- **`skip_negatives`** — `true` drops images that carry no annotation.
+
+The masks are generated on the first call to `get_pairs()` for that split, so
+a dataset can be used exactly as it was exported. `python -m data.prepare
+--src E:/my-dataset` does the same thing ahead of time for all splits.
+
+### Holding out a test split
+
+A dataset that ships no test split can have one carved out of its training
+images with a `split_from_train` block:
+
+```yaml
+  img_dir:
+    test: train          # the test images live in the train folder
+  mask_dir:
+    test: masks/train
+  split_from_train:
+    source: train
+    split: test
+    ratio: 0.2
+    seed: 0
+```
+
+The source split loses the held-out images and the target split gets them, so
+the two never overlap. `ratio` is the fraction held out and `seed` fixes the
+partition — the same seed always produces the same split, which is what makes
+the result reproducible across runs and machines. `evaluate.py` writes the
+exact test images it used to `test_files.txt` next to its metrics JSON.
+
+### Spalling dataset
+
+`Spalling` (Roboflow COCO-segmentation export, `E:/spalling`) holds 647
+training and 72 validation images of 512x512, all of them annotated, with a
+single class (`Spalling`).
+
+It ships **no test split**, so a reproducible test split is held out of the
+training images:
+
+```yaml
+  img_dir:
+    test: train          # the test images live in the train folder
+  mask_dir:
+    test: masks/train
+  split_from_train:
+    source: train
+    split: test
+    ratio: 0.2
+    seed: 0
+```
+
+With this, the 647 training images become **518 train + 129 test**, and the
+72 validation images stay as they are. The three splits never overlap.
+
+`seed` and `ratio` fix the split: the same seed always produces the same
+partition, so the split can be reproduced and audited. `evaluate.py` writes the
+exact test images it used to `test_files.txt` next to its metrics JSON.
+
+To get a different partition, change the seed — but keep it fixed once you
+start comparing runs, otherwise the test set changes underneath you.
+
 ## Training commands
 
 Use `train.py --help` to see the full list of options.

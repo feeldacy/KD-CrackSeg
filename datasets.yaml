@@ -46,3 +46,29 @@ Concrete:
     coverage_threshold: 25
     skip_negatives: true
 
+Spalling:
+  <<: *defaults
+  root: E:/spalling
+  mask_ext: .png
+  img_dir:
+    train: train
+    val: valid
+    test: train          # the test images are held out of the train folder
+  mask_dir:
+    train: masks/train
+    val: masks/val
+    test: masks/train
+  split_from_train:
+    source: train
+    split: test
+    ratio: 0.2
+    seed: 0
+  prepare:
+    kind: coco_segmentation
+    annotation: _annotations.coco.json
+    label_dir: labels/{split}
+    size: 256
+    supersample: 4
+    coverage_threshold: 25
+    skip_negatives: true
+

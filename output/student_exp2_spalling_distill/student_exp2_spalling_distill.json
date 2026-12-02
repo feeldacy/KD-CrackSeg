@@ -1,0 +1,27 @@
+{
+  "dataset": "Spalling",
+  "split": "test",
+  "model": "student",
+  "checkpoint": "runs\\student_exp2_spalling_distill\\best.pth",
+  "images": 129,
+  "threshold": 0.5,
+  "metrics": {
+    "acc": 0.9417316525481356,
+    "precision": 0.8118630082667893,
+    "recall": 0.7890031627858749,
+    "f1": 0.8002698199770852,
+    "iou": 0.6670415703778755,
+    "dice": 0.7618997298007788,
+    "iou_img": 0.6914848467667204
+  },
+  "visualizations": [
+    "0000_000104_jpg.rf.e230948871b76de9a7c6340050f69eee.png",
+    "0001_000133_jpg.rf.386c04d9f66eb7cda089520b81ef1b31.png",
+    "0002_000133_jpg.rf.7824c536c0f421aafe088683a96fe2f3.png",
+    "0003_000134_jpg.rf.f607941745cc2102d4d5de212bc19140.png",
+    "0004_000792_jpg.rf.cb83d43be0085c93f7f7f0ab89891e70.png",
+    "0005_001067_jpg.rf.404c3df1defebad80b61a03f2d00e8e4.png",
+    "0006_001091_jpg.rf.25c1de551b550f00d8331edc4f7935a9.png",
+    "0007_001091_jpg.rf.e4286881c17510d6e7d2c0c7bcdfcb00.png"
+  ]
+}

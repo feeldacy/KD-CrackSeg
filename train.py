@@ -17,13 +17,6 @@ from student_lactnet import LACTNet as StudentLACTNet
 from teacher_lactnet import LACTNet as TeacherLACTNet
 
 
-def make_boundary(mask, k=3):
-    """Boundary GT from the mask: dilation - erosion."""
-    dil = F.max_pool2d(mask, k, 1, k // 2)
-    ero = -F.max_pool2d(-mask, k, 1, k // 2)
-    return (dil - ero).clamp(0, 1)
-
-
 def distillation_loss(student_logits, teacher_logits, temperature):
     """Bernoulli KL distillation for binary segmentation logits."""
     student_logits = student_logits.float() / temperature
@@ -102,8 +95,6 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--out", default="runs/exp1")
     parser.add_argument("--loss", default="dice_bce", choices=["dice_bce", "dice_focal"])
-    parser.add_argument("--bnd_loss", default="dice_bce", choices=["dice_bce", "dice_focal"])
-    parser.add_argument("--bnd_w", type=float, default=0.5)
     parser.add_argument("--aux_w", type=float, default=0.5)
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
@@ -191,13 +182,11 @@ def main():
         )
         for batch_index, (img, mask) in enumerate(train_progress, start=1):
             img, mask = img.to(device), mask.to(device)
-            bnd = make_boundary(mask)
 
             with torch.autocast(device_type="cuda", enabled=(device == "cuda")):
                 out = model(img, gts=[mask, mask])
                 supervised_loss = (
                     sem_criterion(out["pred_semantic"], mask)
-                    + args.bnd_w * bnd_criterion(out["pred_boundary"], bnd)
                     + args.aux_w * out["supervision_loss"]
                 )
                 kd_loss = torch.zeros((), device=device)
@@ -207,10 +196,6 @@ def main():
                     kd_loss = distillation_loss(
                         out["pred_semantic"],
                         teacher_out["pred_semantic"],
-                        args.kd_temperature,
-                    ) + distillation_loss(
-                        out["pred_boundary"],
-                        teacher_out["pred_boundary"],
                         args.kd_temperature,
                     )
                 loss = supervised_loss + args.kd_w * kd_loss
