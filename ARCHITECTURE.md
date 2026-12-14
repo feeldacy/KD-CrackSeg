@@ -1,367 +1,922 @@
-# Architecture of the LACTNet teacher/student pair
+# KD-CrackSeg Architecture
 
-This document explains what the two networks in this repository actually are and
-how they work, in enough detail to reimplement them or to defend their design
-in a paper. Everything here is read off the source code; the shapes and the
-parameter counts were measured, not estimated.
+This document describes the architecture and executable pipeline in the current
+`dev-cy-v2` working tree. It is derived from the source files, configuration,
+tests, and measured values in this repository, rather than from the manuscript
+or historical run descriptions.
 
----
+The repository implements a teacher/student pair for dense defect
+segmentation:
 
-## 1. What the model does
+- `teacher_lactnet.py` defines `LACTNet` with a Swin Transformer branch, a
+  convolutional branch, and adaptive feature fusion.
+- `student_lactnet.py` defines a separate, smaller `LACTNet` with only a
+  depthwise/separable convolution encoder.
+- `train.py` trains the teacher, trains the student directly, or distills a
+  frozen teacher into the student.
+- `evaluate.py` evaluates a checkpoint and can produce per-sample overlays and
+  contact sheets.
+- `dataset.py` and `data/registry.py` provide data pairing, loading,
+  augmentation, and dataset preparation.
 
-Both networks perform **binary segmentation of surface defects** on 256×256 RGB
-tiles. The decoder ends at the second LAM; its logits are the model prediction.
+The implementation is driven by one of the two modes declared in
+`datasets.yaml`:
 
-| Output | Shape | Meaning |
-| --- | --- | --- |
-| `logits` | (B, 1, 256, 256) | raw defect-vs-background logits |
-| `auxiliary_loss` | scalar | LAM3 deep-supervision loss when targets are passed |
+- Legacy binary mode for datasets without a `classes` list.
+- Multi-class mode for datasets with an ordered `classes` list.
 
-The model has one output tensor. These are **logits, not probabilities**; the
-sigmoid is applied by the loss wrapper and during evaluation.
-
----
-
-## 2. The two networks at a glance
-
-| | Teacher | Student |
-| --- | --- | --- |
-| File | `teacher_lactnet.py` | `student_lactnet.py` |
-| Class | `LACTNet` | `LACTNet` |
-| Encoder | Swin Transformer branch **+** Conv branch | Conv branch only |
-| Skip connections | AFFM-fused features | raw Conv features |
-| Decoder | DUC ×3, ending at LAM2 | DUC ×3, ending at LAM2 |
-| Parameters | 24.673 M | 14.556 M |
-| FLOPs @256² | 18.449 G | 13.594 G |
-
-The student is a separately defined convolutional model. The teacher adds a
-Swin Transformer encoder and AFFM feature fusion; both use the same LAM output
-and can participate in single-output knowledge distillation.
+For a current multi-class dataset, `C = len(classes) + 1`, with class ID `0`
+reserved for background and class IDs `1..len(classes)` assigned in YAML
+order.
 
 ---
 
-## 3. Data flow
+## 1. Repository layout
 
-### 3.1 Teacher
+| Path | Responsibility |
+| --- | --- |
+| `teacher_lactnet.py` | Teacher model: Swin + convolution encoder, AFFM fusion, DUC decoder, LAM heads |
+| `student_lactnet.py` | Student model: separable-convolution encoder, lightweight DUC decoder, LAM heads |
+| `arch_registry.py` | Architecture-family lookup and checkpoint metadata/key compatibility |
+| `train.py` | CLI training loop, supervised loss, deep supervision, distillation, validation, checkpoint saving |
+| `evaluate.py` | Test-split evaluation, metric reporting, JSON/CSV reports, and visualizations |
+| `dataset.py` | Image/mask loading, resizing, normalization, flips, and binary/multi-class label conversion |
+| `datasets.yaml` | Dataset roots, split layout, thresholds, classes, and COCO preparation settings |
+| `data/registry.py` | Dataset configuration lookup, pair discovery, split hold-out, and on-demand preparation |
+| `data/prepare.py` | COCO polygon-to-binary-mask and per-class-label-map conversion |
+| `modules/patch_embedding.py` | Non-overlapping 4x4 image patch projection |
+| `modules/position_embedding.py` | Learned absolute position table for the 256x256 layout |
+| `modules/swin_transformer.py` | Window attention, shifted-window attention, and Swin blocks |
+| `modules/conv_block.py` | Teacher convolutional encoder blocks |
+| `modules/dwsep_conv.py` | Student depthwise/separable convolution primitive |
+| `modules/affm.py` | Asymmetric feature fusion and channel attention |
+| `modules/duc.py` | Teacher and student decoder units |
+| `modules/psu_module.py` | Pixel-shuffle upsampling for teacher and student |
+| `modules/residual_block.py` | Dilated residual/SE block and student residual/SE block |
+| `modules/lam.py` | Label-aware binary or multi-class feature gating |
+| `modules/total_loss.py` | Binary and multi-class supervised losses |
+| `modules/metrics.py` | Pooled binary metrics and multi-class per-class/confusion-matrix metrics |
+| `model_complexity.py` | Parameter, estimated FLOP, and FPS measurement |
+| `tests/test_multiclass.py` | Focused tests for LAM, multi-class metrics, validation, and checkpoint inference |
+| `output/` | Saved evaluation JSONs and generated reports |
+| `runs/` | Training checkpoints and validation file lists |
 
+The `deform_conv_block.py` module is present, but neither the teacher nor
+student model imports or instantiates it. It is not part of the current
+architecture.
+
+---
+
+## 2. Dataset and split architecture
+
+### 2.1 Dataset registry
+
+`datasets.yaml` is the source of dataset configuration. Its three built-in
+entries are:
+
+| Dataset | Classes | Train/validation discovery | Test discovery |
+| --- | --- | --- | --- |
+| `DeepCrack` | `["crack"]` | `train.txt` equivalent through folder scan in `train_img`/`train_lab` | `test_img`/`test_lab` |
+| `Crack500` | `["crack"]` | Three list files: `train.txt`, `val.txt`, `test.txt` | List file `test.txt` |
+| `Concrete` | `["crack", "hole", "honeycomb", "pitting", "spalling"]` | Folder scan in `images/train`, `images/valid`, and label preparation | Folder scan in `images/test` |
+
+All three datasets declare a `classes` list and therefore use multi-class
+configuration in the current source. There is no legacy entry in
+`datasets.yaml`, but `SegDataset` and the model still support a legacy
+single-mask path for external or older datasets.
+
+Dataset roots may be absolute or relative:
+
+- Absolute roots in `datasets.yaml` are used directly.
+- Relative roots require `--data_root` or `DATA_ROOT`.
+- List strategy entries (`lists`) join each two-column path in the list to the
+  dataset base.
+- Folder strategy entries match an image stem to
+  `<mask_dir>/<stem><mask_ext>`.
+
+`split_pairs()` creates a deterministic held-out validation set for datasets
+without a `val` split. It uses `random.Random(seed).shuffle(...)` and takes
+`int(len(train_pairs) * val_ratio)` samples.
+
+### 2.2 Common sample transformation
+
+`SegDataset` receives `(image_path, mask_path)` pairs and performs:
+
+1. Open RGB image and grayscale mask.
+2. Resize image to `(256, 256)` with bilinear interpolation.
+3. Resize mask to `(256, 256)` with nearest-neighbor interpolation.
+4. In training mode, apply the same random horizontal or vertical flip to both
+   image and mask.
+5. Convert image to a float tensor and normalize with ImageNet mean
+   `[0.485, 0.456, 0.406]` and standard deviation
+   `[0.229, 0.224, 0.225]`.
+
+Legacy masks become a binary float tensor using `mask_threshold / 255.0`.
+Multi-class masks are converted to integer class IDs. The Concrete
+`mask_value_map` maps source grayscale values to class names and then to IDs.
+
+### 2.3 COCO polygon preparation
+
+Concrete is a Roboflow COCO-segmentation export:
+
+```text
+E:/concrete-v8/
+  images/
+    train/    *.jpg, _annotations.coco.json
+    valid/    *.jpg, _annotations.coco.json
+    test/     *.jpg, _annotations.coco.json
+  masks/      train/ val/ test/
+  labels/     train/ val/ test/
 ```
-input (B,3,256,256)
+
+`data.registry.ensure_prepared()` is called lazily from `get_pairs()` when a
+`prepare` block exists. It:
+
+- Reads `_annotations.coco.json`.
+- Creates 256x256 binary masks.
+- Creates 256x256 class-label PNGs.
+- Skips annotation-negative images by default.
+- Writes a `.version.txt` signature for the class and category configuration.
+- Refreshes stale or incomplete label caches, while raising instead of silently
+  mixing a stale cache.
+
+Polygon rasterization uses supersampling by a factor of `4`. It:
+
+- Scales polygon coordinates from source image dimensions to a `1024x1024`
+  intermediate canvas.
+- Rasterizes each polygon in a 255-valued grayscale canvas.
+- Downsamples with PIL BOX resampling.
+- Converts pixels to foreground only when coverage reaches the configured
+  `25%` threshold.
+
+Label rasterization assigns class IDs to polygons and sorts polygons by source
+`area`, drawing smaller annotations last. Overlaps therefore favor the smaller,
+later-drawn class regions. The default label layout is:
+
+| Pixel ID | Class |
+| ---: | --- |
+| 0 | background |
+| 1 | crack |
+| 2 | hole |
+| 3 | honeycomb |
+| 4 | pitting |
+| 5 | spalling |
+
+The direct preparation command is:
+
+```powershell
+python -m data.prepare --src E:/concrete-v8
+```
+
+---
+
+## 3. Shared model interface
+
+Both teacher and student classes expose `LACTNet(in_ch=3, num_classes=1)` and
+return a dictionary:
+
+```python
+{
+    "logits": logits,
+    "l3": l3,
+    "auxiliary_loss": logits.new_zeros(()),
+}
+```
+
+| Key | Binary shape | Multi-class shape | Meaning |
+| --- | --- | --- | --- |
+| `logits` | `(B, 1, 256, 256)` | `(B, C, 256, 256)` | Full-resolution raw logits |
+| `l3` | `(B, 1, 32, 32)` | `(B, C, 32, 32)` | Auxiliary LAM3 logits |
+| `auxiliary_loss` | scalar | scalar | Placeholder; training computes auxiliary loss externally |
+
+The model does not apply sigmoid or softmax to `logits`; the caller interprets
+raw logits:
+
+- Binary: sigmoid probability, then threshold.
+- Multi-class: argmax at full resolution.
+
+At 256x256 input, neither model has separate boundary, semantic, or fusion
+heads. LAM2 is the only full-resolution prediction head.
+
+---
+
+## 4. Teacher architecture
+
+### 4.1 Input tensors
+
+The teacher expects an RGB tensor with shape `(B, 3, 256, 256)`.
+
+The network processes two encoders in parallel:
+
+```text
+RGB input (B,3,256,256)
 │
-├─ SWIN BRANCH ─────────────────────────────────┐
-│  patch_embed  Conv2d(3→64, k=4, s=4) + LN      │  (B,64,64,64)
-│  pos_embed    learned absolute position        │
-│  swin1        W-MSA + SW-MSA                   │  (B,64,64,64)
-│  swin_down1   Conv2d(64→128, k=2, s=2)         │
-│  swin2        W-MSA + SW-MSA                   │  (B,32,32,128)
-│  swin_down2   Conv2d(128→256, k=2, s=2)        │
-│  swin3        W-MSA + SW-MSA                   │  (B,16,16,256)
-│  swin_down3   Conv2d(256→512, k=2, s=2)        │
-│  swin4        W-MSA + SW-MSA                   │  (B, 8, 8,512)
-│                                                 │
-└─ CONV BRANCH ──────────────────────────────────┤
-   conv1  ConvBlock(3→32)                         │  (B, 32,128,128)
-   conv2  ConvBlock(32→64)                        │  (B, 64, 64, 64)
-   conv3  ConvBlock(64→128)                       │  (B,128, 32, 32)
-   conv4  ConvBlock(128→256)                      │  (B,256, 16, 16)
-   conv5  ConvBlock(256→512)                      │  (B,512,  8,  8)
-                                                 │
-   AFFM FUSION (per scale, Swin_i ⊕ Conv_{i+1}) ───┤
-   affm1(s1, c2)   → (B, 64, 64, 64)              │
-   affm2(s2, c3)   → (B,128, 32, 32)              │
-   affm3(s3, c4)   → (B,256, 16, 16)              │
-   affm4(s4, c5)   → (B,512,  8,  8)              │
-                                                 │
-   DECODER (DUC: pixel-shuffle upsample + skip + dilated residual)
-   d1(f4, f3)  → (B,256, 16, 16)                 │
-   d2(d1, f2)  → (B,128, 32, 32)                 │
-   lam3(d2)    → (B,128, 32, 32) + aux logits l3  │
-   d3(d2, f1)  → (B, 64, 64, 64)                 │
-   lam2(d3)    → logits l2 (B,1,64,64)             │
-   interpolate l2 to input size → logits (B,1,256,256)
+├── Swin branch ────────────────────────────────┐
+│                                               │
+└── Convolution branch ─────────────────────────┤
+                                                ▼
+                                        AFFM fusion stages
+                                                │
+                                                ▼
+                                  DUC decoder / LAM heads
+                                                │
+                                                ▼
+                                  Full-resolution logits
 ```
 
-### 3.2 Student
+### 4.2 Patch embedding
 
-Identical from the Conv branch down. The differences:
+`PatchEmbedding` applies:
 
-- no `patch_embed`, `pos_embed`, `swin1..4`, `swin_down1..3`
-- no `affm1..4`; the skip features are the raw Conv outputs
-  (`d1(c5,c4)`, `d2(d1,c3)`, `d3(d2,c2)`)
+```text
+Conv2d(3, 64, kernel_size=4, stride=4)
+→ BCHW (B,64,64,64)
+→ BHWC (B,64,64,64)
+→ LayerNorm(64)
+```
 
-The output is the upsampled LAM2 logits in both models.
+It asserts that both spatial dimensions are divisible by `4`. The patch grid
+is therefore `(64, 64)`.
+
+`PositionEmbedding` stores one learned table of shape `(1, 4096, 64)`. It
+adds the first `H*W` entries to the patch tokens. This implementation can
+partially truncate the table for a smaller resolution, but it is configured
+and trained for 256x256.
+
+### 4.3 Swin branch
+
+At each Swin stage:
+
+| Module | Input feature layout | Channels | Resolution |
+| --- | --- | ---: | ---: |
+| Patch embedding | `(B,64,64,64)` BHWC | 64 | 64x64 |
+| `swin1` | `(B,64,64,64)` BHWC | 64 | 64x64 |
+| `swin_down1` | `(B,64,64,64)` BCHW | 128 | 32x32 |
+| `swin2` | `(B,32,32,128)` BHWC | 128 | 32x32 |
+| `swin_down2` | `(B,128,32,32)` BCHW | 256 | 16x16 |
+| `swin3` | `(B,16,16,256)` BHWC | 256 | 16x16 |
+| `swin_down3` | `(B,256,16,16)` BCHW | 512 | 8x8 |
+| `swin4` | `(B,8,8,512)` BHWC | 512 | 8x8 |
+
+Stage downsampling uses strided 2x2 convolution. Swin stages retain BHWC
+layout internally and switch to BCHW for downsampling and fusion.
+
+Each `SwinBlock` consists of:
+
+1. An unshifted window block with `shift_size=0`.
+2. A shifted window block with `shift_size=3`.
+
+Each `SwinTransformerBlock` follows a pre-normalized structure:
+
+```text
+x ← x + WindowAttention(LayerNorm(x))
+x ← x + MLP(LayerNorm(x))
+```
+
+The MLP is `Linear(C, 4C) → GELU → LayerNorm(4C) → Linear(4C, C)`.
+`WindowAttention` uses four heads, learned relative-position biases, and
+window size `7x7`.
+
+Padding and an attention mask support resolutions that are not exact multiples
+of seven. The 64x64 and 32x32 stages form 9x9 and 5x5 window grids,
+respectively. The 16x16 stage forms 3x3 grids, and 8x8 is a 2x2 window grid.
+
+### 4.4 Teacher convolution branch
+
+The teacher convolution stages are `ConvBlock` instances:
+
+| Stage | Transform | Output shape |
+| --- | --- | --- |
+| `conv1` | 3 -> 32, downsample by 2 | `(B,32,128,128)` |
+| `conv2` | 32 -> 64, downsample by 2 | `(B,64,64,64)` |
+| `conv3` | 64 -> 128, downsample by 2 | `(B,128,32,32)` |
+| `conv4` | 128 -> 256, downsample by 2 | `(B,256,16,16)` |
+| `conv5` | 256 -> 512, downsample by 2 | `(B,512,8,8)` |
+
+Every `ConvBlock` performs:
+
+```text
+5x5 convolution -> BatchNorm -> GELU
+3x3 depthwise convolution -> 1x1 pointwise convolution -> BatchNorm -> GELU
+3x3 depthwise convolution, stride 2 -> 1x1 pointwise convolution
+→ BatchNorm -> GELU
+```
+
+The branch provides early fine-detail features and strong local inductive bias.
+
+### 4.5 AFFM fusion
+
+The fusion pairing is based on spatial resolution:
+
+| AFFM | Swin feature | Conv feature | Output |
+| --- | --- | --- | --- |
+| `affm1` | `s1`, 64x64 | `c2`, 64x64 | 64 channels |
+| `affm2` | `s2`, 32x32 | `c3`, 32x32 | 128 channels |
+| `affm3` | `s3`, 16x16 | `c4`, 16x16 | 256 channels |
+| `affm4` | `s4`, 8x8 | `c5`, 8x8 | 512 channels |
+
+For each scale:
+
+```text
+Swin -> depthwise 3x3 -> 1x1 -> BN -> ReLU ─┐
+                                             ├─ concat
+Conv -> 1x1 -> BN -> ReLU ----------------───┘
+        │
+        ▼
+3x3 depthwise -> 1x1 -> BN -> ReLU
+        │
+        ▼
+SE/channel attention weights
+        │
+        ▼
+fused feature * attention
+```
+
+Each branch contributes half of the output channel count. Channel attention
+uses global average pooling, a reduction to `C/16`, ReLU, expansion to `C`,
+and sigmoid.
+
+### 4.6 Teacher decoder
+
+The decoder is:
+
+```text
+d1(f4, f3) → (B,256,16,16)
+d2(d1, f2) → (B,128,32,32)
+LAM3(d2)  → gated features + l3 (B,C,32,32)
+d3(d2_lam, f1) → (B,64,64,64)
+LAM2(d3)  → gated features + l2 (B,C,64,64)
+bilinear interpolate l2 → logits (B,C,256,256)
+```
+
+Every DUC unit is:
+
+```text
+PixelShuffle/PSU upsample 2x
+→ concatenate encoder skip
+→ teacher ResidualBlock
+```
+
+The teacher residual block has three regular convolutions with dilation rates
+`1`, `2`, and `5`, plus batch normalization and ReLU. It then applies squeeze-
+and-excite weights, adds a 1x1 shortcut, and applies a final ReLU.
 
 ---
 
-## 4. The building blocks
+## 5. Student architecture
 
-### 4.1 Patch embedding and position embedding
+The student has a convolution-only encoder and a lightweight student decoder.
+It is intentionally structurally similar at the decoder side, but uses
+`DWSep` and `StuDUC` rather than the teacher's full convolution and residual
+blocks.
 
-`modules/patch_embedding.py` — a strided 4×4 convolution turns the RGB image
-into 64×64 tokens of 64 channels, followed by LayerNorm. It asserts the input
-is divisible by 4.
+### 5.1 Student encoder
 
-`modules/position_embedding.py` — learned absolute position embeddings of
-shape (1, 4096, 64), added to the token sequence.
-
-> **The input resolution is locked to 256×256.** The position embedding table is
-> sized for `img_size=256`, so feeding a different resolution either fails or
-> silently truncates the table. This is also why the Concrete dataset's masks
-> are rasterised at 256×256 rather than downsampled from 1280×1280.
-
-### 4.2 Swin Transformer blocks
-
-`modules/swin_transformer.py`. Each `SwinBlock` is two `SwinTransformerBlock`s:
-
-1. **W-MSA** — window multi-head self attention inside non-overlapping 7×7 windows
-2. **SW-MSA** — the same, but with the feature map cyclically shifted by 3 pixels
-   so that information crosses window borders
-
-Each block is pre-norm (`LayerNorm` → attention → residual, `LayerNorm` → MLP →
-residual) with a 4-head MLP expansion of 4×. Window attention uses a learned
-relative-position bias table.
-
-The window size is fixed at 7 while the stage resolutions are 64, 32, 16 and 8,
-so the 8×8 stage is effectively fully attended.
-
-**Cost:** the Swin branch is 9.356 M parameters, 37.7 % of the teacher.
-
-### 4.3 Conv blocks
-
-`modules/conv_block.py`. Each block is:
-
-```
-5×5 Conv (stride 1) → BN → GELU
-3×3 Depthwise Conv (stride 1) → 1×1 Pointwise Conv → BN → GELU
-3×3 Depthwise Conv (stride 2) → 1×1 Pointwise Conv → BN → GELU
+```text
+input (B,3,256,256)
+conv1 DWSep(3,32,stride=2)   → (B,32,128,128)
+conv2 DWSep(32,64,stride=2)  → (B,64,64,64)
+conv3 DWSep(64,128,stride=2) → (B,128,32,32)
+conv4 DWSep(128,256,stride=2)→ (B,256,16,16)
+conv5 DWSep(256,512,stride=2)→ (B,512,8,8)
 ```
 
-The 5×5 kernel gives a wide receptive field cheaply; the depthwise/pointwise
-pair keeps the parameter count low; the final stride-2 depthwise convolution
-does the downsampling. Every block halves the spatial resolution, so
-`conv1..conv5` walk 256 → 128 → 64 → 32 → 16 → 8.
+`DWSep` is:
 
-**Cost:** the Conv branch is 5.077 M parameters, 20.5 % of the teacher.
-
-### 4.4 AFFM — asymmetric feature fusion
-
-`modules/affm.py`. Each AFFM takes the Swin feature and the Conv feature at
-the same scale and fuses them:
-
-```
-Swin  → 3×3 Depthwise Conv → 1×1 Conv → BN → ReLU  ─┐
-Conv  → 1×1 Conv → BN → ReLU                       ─┴─ concat → 3×3 Depthwise → 1×1 → BN → ReLU
-                                                                  │
-                                                          ChannelAttention (SE) → multiply
+```text
+3x3 depthwise convolution, stride configurable
+→ BatchNorm
+→ ReLU6
+→ 1x1 pointwise convolution
+→ BatchNorm
+→ ReLU6
 ```
 
-The channel attention is the classic squeeze-and-excite: global average pool →
-1×1 → ReLU → 1×1 → sigmoid, giving a per-channel weight. The result is
-re-weighted so that channels which matter for the fused representation survive.
+Bias is omitted from both convolution stages. There are no Swin stages,
+position embeddings, or AFFM modules in the student.
 
-Each branch contributes half of the output channels (`out_channels // 2`).
+### 5.2 Student skip connections and decoder
 
-Note the pairing: AFFM *i* fuses Swin stage *i* with Conv stage *i+1*, because
-both sit at the same spatial resolution (Swin's stride-4 patching means Swin
-stage 1 is at 64×64, which is Conv stage 2).
+The student decoder directly skips its convolution stages:
 
-### 4.5 DUC — decoder unit
+```text
+d1(c5,c4) -> (B,256,16,16)
+d2(d1,c3) -> (B,128,32,32)
+LAM3(d2)   -> l3
+d3(d2_lam,c2) -> (B,64,64,64)
+LAM2(d3)   -> l2
+bilinear interpolate l2 -> full-resolution logits
+```
 
-`modules/duc.py`, with `modules/psu_module.py` and `modules/residual_block.py`.
+`StuPSU` uses `DWSep` before pixel shuffle. `StuResidualBlock` uses three
+`DWSep` blocks, batch normalization, ReLU, squeeze-and-excite channel
+attention, and a DWSep-based shortcut.
 
-**PSU** (pixel-shuffle upsampling): a 3×3 convolution expands the channels by
-4× and `nn.PixelShuffle` rearranges them into a 2× larger map. This is
-sub-pixel convolution, which avoids the checkerboard artefacts that plain
-transposed convolution produces — important when the target is a thin crack.
+The student residual blocks do not use the teacher's explicit dilation
+configuration: `DWSep` currently uses fixed 3x3 padding and stride `1`.
 
-**ResidualBlock**: three dilated 3×3 convolutions with dilation 1, 2 and 5,
-each followed by BN and ReLU, then squeeze-and-excite weighting, then a 1×1
-shortcut addition and a final ReLU. The three dilation rates let one block
-aggregate context at several scales without extra pooling.
+---
 
-A DUC unit is `PSU → concat with the skip → ResidualBlock`.
+## 6. LAM and prediction
 
-**Cost:** the three DUC units total 9.480 M parameters, 38.4 % of the teacher
-and 65.1 % of the student. The decoder is the single largest cost in the
-network, and it is the part the student keeps in full.
+`LAM(in_channels, num_classes)` applies a 1x1 class projection:
 
-### 4.6 LAM — label-aware module
+```text
+U → Conv2d(in_channels, num_classes, 1x1) → logits
+U_bar = U * mask
+```
 
-`modules/lam.py`. It is four lines of code and it does something important:
+### Binary mode (`num_classes == 1`)
 
 ```python
-logits = self.proj(U)          # 1×1 conv → (B,1,h,w) coarse mask prediction
-mask   = torch.sigmoid(logits)
-U_bar  = U * mask               # gate the feature map with the predicted mask
-return U_bar, logits
+mask = sigmoid(logits)
 ```
 
-The decoder feature is gated by the network's own current belief about where
-the defect is. Only the channels inside a predicted defect region survive to
-the next stage. This focuses the network's capacity on the target and
-suppresses background clutter — and it returns the logits so the coarse mask
-can be supervised directly.
-
-The LAM2 output `l2` (1/4 resolution, 64×64) is upsampled and used as the
-primary prediction. LAM3's `l3` (1/8 resolution, 32×32) is used for auxiliary
-deep supervision (see §6).
-
-### 4.7 Prediction
-
-The network ends at LAM2. Its 1×1 projection produces `l2`, which is bilinearly
-upsampled to the input resolution and returned as `logits`. There are no
-separate main, side, semantic, boundary, or fusion heads.
-
----
-
-## 5. Why two encoders
-
-Cracks, pitting and spalling are thin, elongated, low-contrast structures
-embedded in large, texture-rich backgrounds.
-
-- The **Conv branch** has a strong local inductive bias and high spatial
-  resolution early on — it resolves fine detail, but its receptive field grows
-  slowly.
-- The **Swin branch** provides long-range context and global structure at
-  every scale — it can tell a crack from a joint between two concrete slabs,
-  which is a decision that depends on context far from the crack itself.
-
-The AFFM modules let the network decide, per scale and per channel, how much
-to trust each view. The teacher is therefore not "a transformer plus a CNN" but
-an explicitly adaptive fusion of a local-detail and a global-context
-representation.
-
-The student keeps only the Conv branch, which is why it is smaller but also
-why distillation is needed to recover some of the teacher's context awareness.
-
----
-
-## 6. How a training step works
-
-`train.py`. One batch of `(image, mask)` goes through:
-
-```
-loss =   L(logits, mask)                                 # dice+bce or focal+dice
-      + 0.5 · L_aux(l3, mask)                            # LAM3 deep supervision
-      +  kd_w · L_KD(student, teacher)                   # distillation only
-```
-
-- **Deep supervision** compares LAM3's `l3` (32×32) against the mask downsampled
-  to its resolution with nearest-neighbour interpolation, using binary
-  cross-entropy. The primary loss supervises LAM2's upsampled logits.
-- **Loss weights** `--aux_w` (0.5) and `--kd_w` (1.0) are
-  command-line arguments. The available losses are `dice_bce`, `dice_focal` and
-  `tversky_focal` (`modules/total_loss.py`), all binary.
-
----
-
-## 7. Knowledge distillation
-
-`train.py --mode distill` trains the student against a frozen teacher.
+### Multi-class mode (`num_classes > 1`)
 
 ```python
-def distillation_loss(student_logits, teacher_logits, temperature):
-    student_logits = student_logits / T
-    teacher_probs  = sigmoid(teacher_logits / T)
-    # Bernoulli KL over [1-p, p], summed over the channel, averaged over pixels
-    return KL(student || teacher) · T²
+prob = softmax(logits, dim=1)
+mask = 1.0 - prob[:, :1]
 ```
 
-The student and teacher's single `logits` output is distilled.
+The gate uses foreground confidence as `1 - background_probability`, while
+`logits` remains C-channel class logits for cross-entropy, Dice, argmax
+prediction, and per-class metrics.
 
-Three things to keep in mind:
-
-1. **The KD loss is Bernoulli**, matching the binary formulation. It would have
-   to be rewritten as a softmax KL for a multi-class model.
-2. **The teacher must be trained on the same dataset.** The KD term matches
-   logit distributions, so a teacher trained on DeepCrack hairlines is a poor
-   supervisor for a Concrete model whose foreground is large pitting regions.
-3. The `T²` factor keeps the gradient magnitudes comparable as the temperature
-   changes.
+LAM3 performs deep supervision at 32x32. LAM2 produces the final 64x64 logits,
+which are bilinearly interpolated to the original image height and width.
 
 ---
 
-## 8. Evaluation
+## 7. Training pipeline
 
-`evaluate.py` computes metrics over the whole test split with
-`modules/metrics.py`:
+### 7.1 Modes
 
-| Metric | How it is aggregated |
+`train.py --mode` has three modes:
+
+| Mode | Trainable model | Teacher | Purpose |
+| --- | --- | --- | --- |
+| `standard` | Teacher | Not loaded | Supervised teacher training |
+| `student` | Student | Not loaded | Supervised student training |
+| `distill` | Student | Teacher, frozen | Supervised student training plus KD |
+
+The teacher checkpoint in distillation mode must match:
+
+- `num_classes`
+- the ordered `classes` list
+- the model implementation and compatible key shapes
+
+The script rejects mismatched class metadata.
+
+### 7.2 Optimizer and scheduling
+
+All modes use:
+
+- AdamW
+- Learning rate `1e-4` by default
+- Weight decay `1e-4`
+- Cosine annealing to zero over `--epochs`
+- Gradient norm clipping to `1.0`
+- CUDA AMP GradScaler when CUDA is available
+- Fixed seed for Python, NumPy, and PyTorch
+
+DataLoader settings are currently:
+
+- Training: batch size `--bs`, shuffle on, 8 workers, pinned memory on CUDA,
+  `drop_last=True`.
+- Validation: batch size `--bs`, shuffle off, 4 workers.
+
+### 7.3 Supervised losses
+
+CLI choices:
+
+| Name | Binary/multi-class | Formula |
+| --- | --- | --- |
+| `dice_bce` | Binary only | BCE on sigmoid probabilities + Dice |
+| `dice_focal` | Binary only | Focal + Dice |
+| `tversky_focal` | Binary only | Focal + Tversky |
+| `ce_dice` | Multi-class only | Weighted/optionally weighted cross-entropy + per-present-class softmax Dice |
+
+Binary losses convert raw logits to sigmoid probabilities inside
+`LogitsLoss` and perform probabilistic calculations in float32, even under
+CUDA autocast.
+
+Multi-class cross-entropy/Dice loss:
+
+```text
+CE(logits, target, class_weights)
++ Dice-weighted mean over foreground classes present in the valid target
+```
+
+The dataset can provide optional class weights:
+
+- `--class_weights 1.0,2.0,...`
+- `--class_weights auto`
+
+Automatic weights are inverse of training-mask pixel frequency, normalized
+by their mean. The weights include the background slot.
+
+### 7.4 Auxiliary/deep-supervision loss
+
+For every batch:
+
+```text
+main_loss = segmentation_loss(full-resolution logits, target)
+aux_loss  = BCE/lAM3 vs. target downsampled to 32x32     # binary
+          or cross_entropy(l3, target downsized to 32x32) # multi-class
+
+supervised_loss = main_loss + aux_w * aux_loss
+```
+
+The default `--aux_w` is `0.5`. LAM3 targets use nearest-neighbor
+interpolation. In binary mode, the 32x32 mask is treated as a single channel.
+In multi-class mode, ignore ID `255` is accepted.
+
+### 7.5 Knowledge distillation
+
+In `distill` mode, the teacher is moved to its device and set to `eval()` with
+no gradient propagation.
+
+For binary logits:
+
+```text
+student logits = student_logits / T
+teacher probs = sigmoid(teacher_logits / T)
+KL(Bernoulli(student || teacher)) summed over class channels
+× T^2
+```
+
+The Bernoulli probability vectors are `[1-p, p]`. The teacher probability
+and complementary probability are clamped away from exact zero and one.
+
+For multi-class logits:
+
+```text
+KL(Categorical student_softmax / softmax teacher)
+summed over classes and averaged over pixels
+× T^2
+```
+
+Both implementations compute `KL(student || teacher)`, not
+`KL(teacher || student)`. In binary mode the implementation is
+`F.kl_div(logsigmoid([-s/T, s/T]), [1-p(t/T), p(t/T)])` summed over
+foreground/background channels. In multi-class mode it is
+`F.kl_div(log_softmax(s/T), softmax(t/T))` summed over classes.
+The effective KD scale is `T² * --kd_w`.
+
+The complete step is:
+
+```text
+loss = supervised_loss + kd_w * kd_loss
+```
+
+Defaults are `kd_w=1.0` and `kd_temperature=2.0`.
+
+### 7.6 Validation and checkpoints
+
+After each epoch, the script runs `EvalMetrics` on the validation loader.
+
+- Binary mode selects `--threshold 0.5`.
+- Multi-class mode reports foreground mean IoU and foreground mean precision,
+  recall, and F1 in the printed validation summary.
+
+Every epoch writes `last.pth`:
+
+```text
+model        model.state_dict()
+opt          optimizer state
+epoch        zero-based epoch index
+model_type   teacher or student
+mode         standard, student, or distill
+arch         lactnet
+num_classes  C
+classes      ordered class names or null
+```
+
+When validation F1 improves, `best.pth` is written with the model metadata.
+The `best.pth` format excludes optimizer state to reduce size.
+
+The script writes `<out>/val_files.txt` containing validation image filenames.
+
+### 7.7 Initialization and compatibility
+
+`--init_from` loads only compatible weight tensors:
+
+- Key must exist in the destination state dictionary.
+- Tensor shape must match exactly.
+- Mismatched/missing keys are printed and skipped.
+
+`arch_registry.load_compatible_checkpoint()` is used by evaluation and
+distillation. It performs the same shape-guarded, non-strict load.
+
+Checkpoint metadata is recovered from:
+
+1. `num_classes` in a checkpoint dictionary.
+2. `lam2.proj.weight.shape[0]` if metadata is absent.
+3. Legacy bare state dicts default to `num_classes=1`.
+
+Role detection checks for teacher keys (`affm`, `patch_embed`, `swin`) or
+student `conv1` keys. `detect_arch()` also recognizes explicit `arch`,
+`model_type`, or `role` metadata.
+
+### 7.8 Reporting and optional training controls
+
+The following defaults preserve the original behavior:
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--class_weights` | `None` | Accepts `auto`, `auto_log`, or comma-separated weights |
+| `--class_weight_max_ratio R` | no clipping | Clips max/min class-weight ratio to at most `R` |
+| `--aux_mode` | `nearest` | `upsample` upsamples multi-class `l3` to full resolution; binary mode rejects it |
+| `--dice_mode` | `present` | `all` includes every foreground class in Dice |
+| `--aug` | `basic` | `extended` adds 90-degree rotation, scale/crop, and image-only brightness/contrast jitter |
+| `--include_negatives FRAC` | `0.0` | Adds deterministic COCO-negative training images for Concrete |
+| `--arch` | `lactnet` | Selects `lactnet_hr` for the explicit high-resolution variant |
+| `--window_size` | `7` | Teacher-only Swin window size; `8` uses shift 4 |
+| `--resume` | `None` | Restores model, optimizer, scheduler, scaler, epoch, and RNG state |
+
+---
+
+## 8. Evaluation pipeline
+
+`evaluate.py` loads a test split and constructs `SegDataset(..., train=False)`.
+The model architecture is selected by `--model teacher|student`.
+
+The checkpoint and dataset must agree on:
+
+- `num_classes`
+- ordered `classes`, when both sides provide it
+
+Evaluation uses `torch.inference_mode()`, batch size `--batch_size`, and
+`--threshold` for binary sigmoid predictions.
+
+### 8.1 Binary metrics
+
+Binary metric accumulation pools true positive, false positive, false
+negative, and true negative counts across the entire test split:
+
+| Metric | Formula |
 | --- | --- |
-| `acc`, `precision`, `recall`, `f1`, `iou` | over pooled TP/FP/FN/TN of the entire split |
-| `dice`, `iou_img` | mean of the per-image scores |
+| Accuracy | `(TP+TN)/(TP+TN+FP+FN)` |
+| Precision | `TP/(TP+FP)` |
+| Recall | `TP/(TP+FN)` |
+| F1 | `2*precision*recall/(precision+recall)` |
+| IoU | `TP/(TP+FP+FN)` |
 
-Note that `dice` is a **mean of per-image Dice**, which is not the same number
-as `f1` computed from pooled counts. The two columns in the manuscript tables
-have to be read with that in mind.
+It additionally keeps per-image Dice and per-image IoU sums:
+
+| Metric | Meaning |
+| --- | --- |
+| `dice` | Mean of per-image binary Dice scores |
+| `iou_img` | Mean of per-image binary IoU scores |
+
+The pooled F1 and mean per-image Dice are intentionally not equal.
+
+### 8.2 Multi-class metrics
+
+Multi-class evaluation:
+
+1. Argmax logits to class ID.
+2. Flatten valid targets; target ID `255` is excluded.
+3. Accumulate a `(C,C)` row=true / column=predicted confusion matrix.
+4. Calculate per-class IoU, precision, recall, and F1.
+5. Calculate foreground mean IoU.
+6. Calculate mean IoU with background.
+7. Calculate accuracy.
+
+Absent classes receive zero rather than being treated as perfect predictions.
+For a class with no ground-truth pixels:
+
+- `iou`, `precision`, `recall`, and `f1` are `NaN` in code.
+- JSON reports emit `"n/a"`; CSV reports emit `n/a`.
+- The class is excluded from foreground mean IoU and foreground mean F1.
+- `n_classes_in_mean` reports the number of foreground GT-present classes.
+- If a missing-GT class is predicted, the report prints a
+  `predicted but absent: <class>, <pixels>` warning.
+
+Validation selects `best.pth` using foreground macro-F1 over GT-present
+foreground classes. It does not use accuracy or a background-inclusive average.
+
+The evaluator prints the common metrics and writes:
+
+- Optional JSON report via `--output`.
+- `<dataset>_confusion_matrix.csv` for multi-class runs.
+- `<dataset>_per_class.csv` for multi-class runs.
+
+### 8.3 Visualizations
+
+The evaluator can select test samples by:
+
+- `--vis_index` (one or more zero-based indices)
+- `--vis_count N`
+- `--vis_all`
+
+Binary visualizations create a three-panel image:
+
+```text
+Input | ground truth in green | prediction in red
+```
+
+Multi-class visualizations add a class-color legend and use separate colors
+for every foreground class.
+
+`--vis_sheet` combines all selected canvases into `contact_sheet.png`.
+
+With `--eval_original_res`, evaluation additionally upsampled logits
+bilinearly to each original image size and compares against the original mask.
+It does not resize the original mask. COCO masks are rasterized at original
+resolution using the repository's supersampling and coverage implementation.
+Separate `_origres` JSON and CSV files are written.
 
 ---
 
-## 9. Parameter breakdown
+## 9. Model complexity
 
-Measured on the actual models with
-`python model_complexity.py --model all --device cpu --warmup 0 --iterations 1`:
+Complexity values measured from the current source with:
 
-**Teacher — 24.673 M**
+```powershell
+python model_complexity.py --model all --device cpu --batch-size 1 --warmup 0 --iterations 1
+```
+
+at a 256x256 input with `num_classes=1`:
+
+| Model | Parameters | FLOPs | CPU FPS |
+| --- | ---: | ---: | ---: |
+| Teacher | 24.673 M | 18.449 G | 13.35 |
+| Student | 1.450 M | 0.935 G | 85.03 |
+
+Teacher parameter breakdown:
 
 | Component | Parameters | Share |
 | --- | ---: | ---: |
-| Encoder (Swin + Conv branches) | 14.433 M | 58.5 % |
-| Decoder (3 × DUC) | 9.480 M | 38.4 % |
-| AFFM ×4 | 0.761 M | 3.1 % |
-| LAM ×2 | <0.001 M | <0.1 % |
+| Convolution encoder | 5.077 M | 20.6% |
+| Swin encoder and position embeddings | 9.356 M | 37.9% |
+| AFFM fusion x4 | 0.761 M | 3.1% |
+| DUC decoder x3 | 9.480 M | 38.4% |
+| LAM x2 | 0.000194 M | <0.01% |
+| **Total** | **24.673 M** | **100%** |
 
-**Student — 14.556 M**
+Student parameter breakdown:
 
 | Component | Parameters | Share |
 | --- | ---: | ---: |
-| Decoder (3 × DUC) | 9.480 M | 65.1 % |
-| Conv encoder | 5.077 M | 34.9 % |
-| LAM ×2 | <0.001 M | <0.1 % |
+| DWSep encoder | 0.181 M | 12.5% |
+| StuDUC decoder x3 | 1.269 M | 87.5% |
+| LAM x2 | 0.000194 M | 0.013% |
+| **Total** | **1.450 M** | **100%** |
 
-The teacher's Swin branch and AFFMs account for the difference between the
-teacher and student parameter counts.
+The FLOP counter hooks all `Conv2d`, linear layers, and `WindowAttention`
+matrix products. It excludes normalization, activation, pixel shuffle,
+interpolation, and elementwise operations. The printed FLOPs are therefore
+estimated compute, not a complete end-to-end wall-clock cost.
+
+FPS is host/device dependent and depends on batch size, warmup, precision,
+threading, and CUDA backend.
+
+Using `--num_classes 6 --per-dataset` also reports current counts for all YAML
+datasets. Current CPU estimates:
+
+| Variant | Num classes | Teacher params | Teacher FLOPs | Student params | Student FLOPs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lactnet`, window 7 | 1 | 24.673 M | 18.449 G | 1.450 M | 0.935 G |
+| `lactnet_hr`, window 7 | 1 | 24.787 M | 20.329 G | 1.469 M | 1.266 G |
+| `lactnet`, window 8 | 6 | 24.676 M | 17.583 G | 1.451 M | 0.939 G |
+
+`lactnet_hr` is a separate checkpoint architecture. It adds a fourth decoder
+stage at 128x128 and a third LAM; existing `lactnet` parameter shapes are
+unchanged.
+
+### Historical-checkpoint caveat
+
+The source student is much smaller than the saved historical student
+checkpoints. Legacy `runs/*/student*/*.pth` artifacts contain about 14.70 M
+values and are from a different, broader student implementation. The current
+`load_compatible_checkpoint()` mechanism skips shape/key mismatches, so loading
+one into the current student will not automatically yield a valid historical
+student inference and may silently reuse only compatible weights.
+
+For reproducible current results, train a new student with the source in this
+working tree or rebuild/checkpoint the intended historical architecture under
+an explicit versioned model name.
 
 ---
 
-## 10. File map
+## 10. Checkpoint compatibility
 
-| File | Contains |
-| --- | --- |
-| `teacher_lactnet.py` | Teacher `LACTNet` |
-| `student_lactnet.py` | Student `LACTNet` |
-| `arch_registry.py` | architecture registry; maps a checkpoint to the right class |
-| `modules/patch_embedding.py` | `PatchEmbedding` |
-| `modules/position_embedding.py` | `PositionEmbedding` |
-| `modules/swin_transformer.py` | `WindowAttention`, `SwinTransformerBlock`, `SwinBlock` |
-| `modules/conv_block.py` | `ConvBlock` |
-| `modules/affm.py` | `ChannelAttention`, `AFFM` |
-| `modules/duc.py` | `DUC` |
-| `modules/psu_module.py` | `PSU` (pixel-shuffle upsampling) |
-| `modules/residual_block.py` | `SEBlock`, `ResidualBlock` |
-| `modules/lam.py` | `LAM` (label-aware module) |
-| `modules/total_loss.py` | Dice / Focal / Tversky losses, `build_loss` |
-| `modules/metrics.py` | `EvalMetrics` |
-| `train.py` | training loop and single-output distillation loss |
-| `evaluate.py` | test-split evaluation and visualisation |
-| `model_complexity.py` | parameter / FLOP / FPS measurement |
-| `dataset.py` | `SegDataset` — image + mask pairs at 256×256 |
-| `data/registry.py` | dataset lookup, pair matching, on-demand mask conversion |
-| `data/prepare.py` | COCO-polygon → mask PNG conversion |
+Checkpoint dictionaries are accepted by:
+
+```text
+checkpoint["model"]
+```
+
+or, for legacy bare state dicts, the dict itself.
+
+For a load:
+
+- Only keys present in both source and destination are considered.
+- Tensor shapes must match.
+- `load_state_dict(..., strict=False)` is used after filtering.
+- Skipped keys and missing destination keys are reported.
+
+The repository does not perform automatic architecture conversion or automatic
+interpolation of position embeddings. A teacher checkpoint must not be loaded
+into the student unless the common keys are semantically valid.
 
 ---
 
-## 11. Limitations worth knowing before you extend this
+## 11. End-to-end execution flows
 
-1. **The pipeline is binary.** The losses (Dice/Focal/Tversky), deep
-   supervision (binary cross-entropy), distillation loss (Bernoulli KL) and
-   `EvalMetrics` assume a single foreground channel. Moving to multiple defect
-   classes means updating all of them together.
-2. **The input resolution is fixed at 256×256** by the position embedding and
-   the window sizes. Any larger-resolution experiment needs the position
-   embedding interpolated and the Swin window scheme revisited.
-3. **The FLOPs figure excludes elementwise operations, normalisation and
-   interpolation.** It is a conv-and-matmul count and therefore understates
-   actual runtime cost.
-4. **The window size is hard-coded to 7** in `SwinTransformerBlock`, while the
-   stage resolutions are 64, 32, 16 and 8. The finest stage is effectively
-   global attention; the coarsest is heavily padded.
+### Teacher training
+
+```text
+datasets.yaml
+  → get_pairs(train/test/val)
+  → ensure_prepared(Concrete)
+  → SegDataset
+  → DataLoader
+  → TeacherLACTNet
+  → supervised loss
+  → auxiliary LAM3 loss
+  → AdamW + cosine schedule
+  → validate
+  → last.pth / best.pth
+```
+
+### Student training
+
+```text
+datasets.yaml
+  → student DataLoader
+  → StudentLACTNet
+  → supervised loss
+  → auxiliary LAM3 loss
+  → AdamW
+  → validate
+  → last.pth / best.pth
+```
+
+### Distillation
+
+```text
+StudentLACTNet trainable
+  + teacher checkpoint → TeacherLACTNet frozen
+  + same input
+  → student logits / teacher logits
+  → supervised loss
+  + KD loss
+  → student update only
+```
+
+### Evaluation
+
+```text
+checkpoint metadata
+  → validate num_classes/classes
+  → teacher or student model
+  → test DataLoader
+  → logits
+  → sigmoid/threshold or argmax
+  → pooled/per-class metrics
+  → optional JSON/CSV
+  → optional visualizations
+```
+
+---
+
+## 12. Limitations and extension constraints
+
+1. **Model fixed at 256x256 for Swin.** The patch grid and learned position
+   table are configured for 256x256; changing input size can affect position
+   layout and window/padding behavior.
+2. **Historical student mismatch.** The current student has 1.450 M parameters
+   and is not shape-compatible as a whole with old 14.70 M student checkpoints.
+3. **Deformable convolution is unused.** `DeformableConv2d` exists only in
+   `modules/deform_conv_block.py` and is disconnected from both current
+   forward paths.
+4. **Class configuration must agree everywhere.** Dataset classes, LAM heads,
+   losses, checkpoint metadata, metrics, and visualizations all depend on
+   `num_classes`; mismatches are blocked by validation or shape-compatible
+   loading.
+5. **Binary and multi-class losses differ.** Binary loss choices are rejected
+   for multi-class datasets, and `ce_dice` is rejected for legacy datasets.
+6. **KD temperature must be positive.** The CLI rejects non-positive
+   temperatures and negative KD weights.
+7. **Distillation requires an explicit teacher.** No teacher is inferred from
+   `--mode distill`; `--teacher_checkpoint` is mandatory and validated.
+8. **DataLoader worker and dropout assumptions are fixed.** Training uses eight
+   workers and validation uses four; `drop_last=True` is enabled for training.
+9. **Seed does not guarantee cross-platform determinism.** It seeds NumPy,
+   Python, and PyTorch but does not enable all CUDA deterministic-algorithm
+   settings.
+10. **No checkpoint training-config parser exists.** Epoch metadata and model
+    metadata are saved, but KD hyperparameters, exact command line, seed, and
+    historical loss settings are not.
+11. **Per-class Dice behavior differs in multi-class mode.** It averages across
+    present foreground classes and includes a batch effect; it is not identical
+    to pooled binary F1.
+12. **FLOPs are incomplete.** Elementwise operations, softmax, sigmoid,
+    normalization, interpolation, pixel shuffle internals, and deformable
+    sampling are omitted or approximated.
+13. **The direct prepare tool does not enforce the YAML source root.**
+    `python -m data.prepare --src` is a direct export conversion tool; regular
+    dataset access is controlled by `datasets.yaml` and `get_pairs()`.

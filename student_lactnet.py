@@ -5,8 +5,10 @@ import torch.nn.functional as F
 from modules import duc, dwsep_conv, lam
 
 class LACTNet(nn.Module):
-    def __init__(self, in_ch=3, num_classes=1):
+    def __init__(self, in_ch=3, num_classes=1, arch_variant="lactnet"):
         super().__init__()
+        self.num_classes = num_classes
+        self.arch_variant = arch_variant
 
         # ---------- ConvBlock branch (middle), each one downsamples x2 ----------
         self.conv1 = dwsep_conv.DWSep(in_ch, 32, strides_depthwise=2)
@@ -19,9 +21,13 @@ class LACTNet(nn.Module):
         self.d1 = duc.StuDUC(512, 256, 256)
         self.d2 = duc.StuDUC(256, 128, 128)
         self.d3 = duc.StuDUC(128, 64, 64)
+        if arch_variant == "lactnet_hr":
+            self.d4 = duc.StuDUC(64, 32, 32)
         # ---------- LAMs ----------
         self.lam3 = lam.LAM(128, num_classes)
         self.lam2 = lam.LAM(64, num_classes)
+        if arch_variant == "lactnet_hr":
+            self.lam1 = lam.LAM(32, num_classes)
 
     def forward(self, x, gts=None):
     
@@ -38,20 +44,22 @@ class LACTNet(nn.Module):
         d2, l3 = self.lam3(d2)
         d3 = self.d3(d2, c2)
         d3, l2 = self.lam2(d3)
+        if self.arch_variant == "lactnet_hr":
+            d4 = self.d4(d3, c1)
+            d4, l1 = self.lam1(d4)
+            logits = F.interpolate(
+                l1, size=x.shape[-2:], mode="bilinear", align_corners=False
+            )
+            return {
+                "logits": logits,
+                "l3": l3,
+                "auxiliary_loss": logits.new_zeros(()),
+            }
         logits = F.interpolate(
             l2, size=x.shape[-2:], mode="bilinear", align_corners=False
         )
-
-        auxiliary_loss = logits.new_zeros(())
-        if gts is not None and len(gts) > 0:
-            target = gts[0].to(l3.device, dtype=l3.dtype)
-            if target.shape[-2:] != l3.shape[-2:]:
-                target = F.interpolate(target, size=l3.shape[-2:], mode="nearest")
-            auxiliary_loss = F.binary_cross_entropy_with_logits(
-                l3.squeeze(1), target.squeeze(1).float()
-            )
-
         return {
             "logits": logits,
-            "auxiliary_loss": auxiliary_loss,
+            "l3": l3,
+            "auxiliary_loss": logits.new_zeros(()),
         }

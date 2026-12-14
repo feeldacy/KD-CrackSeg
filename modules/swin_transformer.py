@@ -175,10 +175,15 @@ class SwinTransformerBlock(nn.Module):
 
 
 class SwinBlock(nn.Module):
-    def __init__(self, dims, ip_res, ss_size = 3):
+    def __init__(self, dims, ip_res, ss_size=3, window_size=7):
         super().__init__()
-        self.swtb1 = SwinTransformerBlock(dim=dims, input_resolution=ip_res)
-        self.swtb2 = SwinTransformerBlock(dim=dims, input_resolution=ip_res, shift_size=ss_size)
+        self.swtb1 = SwinTransformerBlock(
+            dim=dims, input_resolution=ip_res, window_size=window_size
+        )
+        self.swtb2 = SwinTransformerBlock(
+            dim=dims, input_resolution=ip_res,
+            window_size=window_size, shift_size=ss_size,
+        )
 
     def forward(self, x):
         return self.swtb2(self.swtb1(x))

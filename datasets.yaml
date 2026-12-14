@@ -3,6 +3,8 @@ _defaults: &defaults
 
 DeepCrack: 
   <<: *defaults
+  classes:
+    - crack
   root: E:/DeepCrack/
   mask_ext: .png
   img_dir:
@@ -14,6 +16,8 @@ DeepCrack:
   
 Crack500:
   <<: *defaults
+  classes:
+    - crack
   root: E:/CRACK500/
   lists:
     train: train.txt
@@ -27,6 +31,19 @@ Crack500:
 # are left out.
 Concrete:
   <<: *defaults
+  classes:
+    - crack
+    - hole
+    - honeycomb
+    - pitting
+    - spalling
+  category_map:
+    1: crack
+    2: hole
+    3: honeycomb
+    4: pitting
+    5: spalling
+    concrete: background
   root: E:/concrete-v8
   mask_ext: .png
   img_dir:

@@ -5,18 +5,23 @@ import torch.nn.functional as F
 from modules import patch_embedding, position_embedding, swin_transformer, duc, conv_block, affm, lam
 
 class LACTNet(nn.Module):
-    def __init__(self, in_ch=3, num_classes=1):
+    def __init__(self, in_ch=3, num_classes=1, window_size=7,
+                 arch_variant="lactnet"):
         super().__init__()
+        self.num_classes = num_classes
+        self.window_size = window_size
+        self.arch_variant = arch_variant
 
         # ---------- Swin branch (left) ----------
         self.patch_embed = patch_embedding.PatchEmbedding(in_ch, 64, patch_size=4)
         self.pos_embed = position_embedding.PositionEmbedding(embed_dim=64, img_size=256, patch_size=4)
 
         # Each Swin stage applies window attention and shifted-window attention.
-        self.swin1 = swin_transformer.SwinBlock(64, (64, 64))
-        self.swin2 = swin_transformer.SwinBlock(128, (32, 32))
-        self.swin3 = swin_transformer.SwinBlock(256, (16, 16))
-        self.swin4 = swin_transformer.SwinBlock(512, (8, 8))
+        shift_size = window_size // 2
+        self.swin1 = swin_transformer.SwinBlock(64, (64, 64), shift_size, window_size)
+        self.swin2 = swin_transformer.SwinBlock(128, (32, 32), shift_size, window_size)
+        self.swin3 = swin_transformer.SwinBlock(256, (16, 16), shift_size, window_size)
+        self.swin4 = swin_transformer.SwinBlock(512, (8, 8), shift_size, window_size)
 
         # Downsample between Swin stages: halve spatial, double channels
         self.swin_down1 = nn.Conv2d(64, 128, kernel_size=2, stride=2)
@@ -40,9 +45,13 @@ class LACTNet(nn.Module):
         self.d1 = duc.DUC(512, 256, 256)
         self.d2 = duc.DUC(256, 128, 128)
         self.d3 = duc.DUC(128, 64, 64)
+        if arch_variant == "lactnet_hr":
+            self.d4 = duc.DUC(64, 32, 32)
         # ---------- LAMs ----------
         self.lam3 = lam.LAM(128, num_classes)
         self.lam2 = lam.LAM(64, num_classes)
+        if arch_variant == "lactnet_hr":
+            self.lam1 = lam.LAM(32, num_classes)
 
     def forward(self, x, gts=None):
         # Swin stages use BHWC, while convolutions and fusion use BCHW.
@@ -74,20 +83,22 @@ class LACTNet(nn.Module):
         d2, l3 = self.lam3(d2)
         d3 = self.d3(d2, f1)
         d3, l2 = self.lam2(d3)
+        if self.arch_variant == "lactnet_hr":
+            d4 = self.d4(d3, c1)
+            d4, l1 = self.lam1(d4)
+            logits = F.interpolate(
+                l1, size=x.shape[-2:], mode="bilinear", align_corners=False
+            )
+            return {
+                "logits": logits,
+                "l3": l3,
+                "auxiliary_loss": logits.new_zeros(()),
+            }
         logits = F.interpolate(
             l2, size=x.shape[-2:], mode="bilinear", align_corners=False
         )
-
-        auxiliary_loss = logits.new_zeros(())
-        if gts is not None and len(gts) > 0:
-            target = gts[0].to(l3.device, dtype=l3.dtype)
-            if target.shape[-2:] != l3.shape[-2:]:
-                target = F.interpolate(target, size=l3.shape[-2:], mode="nearest")
-            auxiliary_loss = F.binary_cross_entropy_with_logits(
-                l3.squeeze(1), target.squeeze(1).float()
-            )
-
         return {
             "logits": logits,
-            "auxiliary_loss": auxiliary_loss,
+            "l3": l3,
+            "auxiliary_loss": logits.new_zeros(()),
         }

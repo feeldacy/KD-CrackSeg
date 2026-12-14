@@ -91,30 +91,55 @@ def rasterise(anns, img_w, img_h, size, supersample, coverage_threshold):
     )
 
 
-def rasterise_labels(anns, img_w, img_h, size, supersample, categories):
-    """Same as ``rasterise`` but keeps the category id of every pixel."""
+def rasterise_labels(anns, img_w, img_h, size, supersample, category_map, classes,
+                     coverage_threshold=25.0):
+    """Rasterise label coverage at target size, then resolve overlaps.
+
+    Each class uses the same supersampling and coverage threshold as the binary
+    mask. Candidate classes at a pixel are resolved by smaller source area.
+    """
     big = size * supersample
-    canvas = Image.new("L", (big, big), 0)
-    draw = ImageDraw.Draw(canvas)
     scale_x = big / img_w
     scale_y = big / img_h
-
+    name_to_id = {name: i + 1 for i, name in enumerate(classes)}
+    category_map = {str(k): v for k, v in category_map.items()}
+    coverage = {
+        cls_id: np.zeros((size, size), dtype=np.float32)
+        for cls_id in range(1, len(classes) + 1)
+    }
+    areas = {cls_id: [] for cls_id in coverage}
     for ann in anns:
         polygons = polygon_points(ann.get("segmentation"))
         if polygons is None:
             continue
-        category = categories.get(ann.get("category_id"), 0)
+        category = category_map.get(str(ann.get("category_id")), "background")
+        category_id = 0 if category == "background" else name_to_id[category]
+        if category_id == 0:
+            continue
+        canvas = Image.new("L", (big, big), 0)
+        draw = ImageDraw.Draw(canvas)
         for points in polygons:
             scaled = [(x * scale_x, y * scale_y) for x, y in points]
-            draw.polygon(scaled, fill=category)
+            draw.polygon(scaled, fill=255)
+        down = np.asarray(canvas.resize((size, size), Image.Resampling.BOX),
+                          dtype=np.float32) / 255.0
+        coverage[category_id] = np.maximum(coverage[category_id], down)
+        areas[category_id].append(float(ann.get("area", 0)))
 
-    if supersample == 1:
-        mask = canvas
-    else:
-        mask = canvas.resize((size, size), Image.BOX)
-    # The averaged value keeps the id of the dominant polygon in each pixel.
-    highest = max(categories.values(), default=0)
-    return mask.point(lambda v: min(highest, int(round(v))))
+    label = np.zeros((size, size), dtype=np.uint8)
+    threshold = coverage_threshold / 100.0
+    for y in range(size):
+        for x in range(size):
+            candidates = [
+                cls_id for cls_id in coverage
+                if coverage[cls_id][y, x] >= threshold
+            ]
+            if candidates:
+                label[y, x] = min(
+                    candidates,
+                    key=lambda cls_id: min(areas[cls_id], default=0),
+                )
+    return Image.fromarray(label, mode="L")
 
 
 def load_annotations(annotation_path):
@@ -145,6 +170,8 @@ def prepare_split(
     supersample=4,
     coverage_threshold=25.0,
     skip_negatives=True,
+    classes=None,
+    category_map=None,
 ):
     """Convert one split of a COCO-segmentation export into mask PNGs.
 
@@ -189,7 +216,9 @@ def prepare_split(
 
         if label_dir is not None:
             label = rasterise_labels(
-                anns, image["width"], image["height"], size, supersample, categories
+                anns, image["width"], image["height"], size, supersample,
+                category_map or {}, classes or [],
+                coverage_threshold=coverage_threshold,
             )
             label.save(label_dir / f"{stem}.png")
 
@@ -204,7 +233,8 @@ def prepare_split(
     }
 
 
-def ensure_prepared(base, img_dir, mask_dir, prepare_cfg, split):
+def ensure_prepared(base, img_dir, mask_dir, prepare_cfg, split,
+                    classes=None, category_map=None):
     """Make sure the mask PNGs of a split exist, converting them if needed.
 
     Args:
@@ -230,7 +260,29 @@ def ensure_prepared(base, img_dir, mask_dir, prepare_cfg, split):
     expected = count_annotated_images(annotation_path)
     mask_dir = Path(mask_dir)
     have = len(list(mask_dir.glob("*.png"))) if mask_dir.is_dir() else 0
-    if expected and have >= expected:
+    stale = False
+    label_dir = prepare_cfg.get("label_dir")
+    if classes is not None and label_dir:
+        label_dir_path = base / label_dir.format(split=split)
+        signature_path = label_dir_path / ".version.txt"
+        signature = json.dumps(
+            {
+                "classes": classes,
+                "category_map": category_map,
+                "label_rasterizer": "coverage_v2",
+                "coverage_threshold": prepare_cfg.get("coverage_threshold", 25.0),
+                "supersample": prepare_cfg.get("supersample", 4),
+            },
+            sort_keys=False,
+        )
+        stale = not signature_path.exists() or signature_path.read_text(encoding="utf-8") != signature
+        if stale:
+            if label_dir_path.is_dir() and any(label_dir_path.glob("*.png")):
+                raise RuntimeError(
+                    f"[{split}] stale multiclass label cache at {label_dir_path}; "
+                    "re-run `python -m data.prepare --src E:/concrete-v8`"
+                )
+    if expected and have >= expected and not stale:
         return mask_dir
 
     label_dir = prepare_cfg.get("label_dir")
@@ -249,6 +301,8 @@ def ensure_prepared(base, img_dir, mask_dir, prepare_cfg, split):
         supersample=prepare_cfg.get("supersample", 4),
         coverage_threshold=prepare_cfg.get("coverage_threshold", 25.0),
         skip_negatives=prepare_cfg.get("skip_negatives", True),
+        classes=classes,
+        category_map=category_map,
     )
     print(
         f"[{split}] {stats['written']} masks written"
@@ -257,6 +311,22 @@ def ensure_prepared(base, img_dir, mask_dir, prepare_cfg, split):
         f" | {stats['missing']} missing images"
         f" | foreground {stats['foreground_pct']:.2f}% of the canvas"
     )
+    if classes is not None and label_dir is not None:
+        label_dir_path = Path(label_dir)
+        label_dir_path.mkdir(parents=True, exist_ok=True)
+        (label_dir_path / ".version.txt").write_text(
+            json.dumps(
+                {
+                    "classes": classes,
+                    "category_map": category_map,
+                    "label_rasterizer": "coverage_v2",
+                    "coverage_threshold": prepare_cfg.get("coverage_threshold", 25.0),
+                    "supersample": prepare_cfg.get("supersample", 4),
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
     return mask_dir
 
 
@@ -281,6 +351,10 @@ def main():
         help="Also write empty masks for images without annotations",
     )
     args = parser.parse_args()
+    import yaml
+    cfg = yaml.safe_load(open("datasets.yaml", encoding="utf-8")).get("Concrete", {})
+    classes = cfg.get("classes")
+    category_map = cfg.get("category_map")
 
     src = args.src
     out_root = args.out or src
@@ -301,7 +375,25 @@ def main():
             supersample=args.supersample,
             coverage_threshold=args.coverage_threshold,
             skip_negatives=not args.keep_negatives,
+            classes=classes,
+            category_map=category_map,
         )
+        if classes is not None:
+            label_dir = out_root / "labels" / split
+            label_dir.mkdir(parents=True, exist_ok=True)
+            (label_dir / ".version.txt").write_text(
+                json.dumps(
+                    {
+                        "classes": classes,
+                        "category_map": category_map,
+                        "label_rasterizer": "coverage_v2",
+                        "coverage_threshold": args.coverage_threshold,
+                        "supersample": args.supersample,
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
         print(
             f"[{split}] {stats['written']} masks written"
             f" | {stats['negatives']} images without annotation"

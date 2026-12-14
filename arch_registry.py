@@ -6,6 +6,8 @@ complexity scripts all resolve their models through this registry, so adding
 a new architecture only has to be done here.
 """
 
+import torch
+
 from student_lactnet import LACTNet as StudentLACTNet
 from teacher_lactnet import LACTNet as TeacherLACTNet
 
@@ -13,6 +15,11 @@ from teacher_lactnet import LACTNet as TeacherLACTNet
 ARCH_REGISTRY = {
     # The original LACTNet pair, trained on 256x256 tiles.
     "lactnet": {
+        "teacher": TeacherLACTNet,
+        "student": StudentLACTNet,
+        "size": (256, 256),
+    },
+    "lactnet_hr": {
         "teacher": TeacherLACTNet,
         "student": StudentLACTNet,
         "size": (256, 256),
@@ -104,3 +111,43 @@ def detect_arch_from_keys(checkpoint):
         return "student"
 
     return None
+
+
+def build_model(role, num_classes=1):
+    cls = get_model_class("lactnet", role)
+    return cls(num_classes=num_classes)
+
+
+def checkpoint_metadata(checkpoint):
+    if not isinstance(checkpoint, dict):
+        checkpoint = {}
+    num_classes = checkpoint.get("num_classes")
+    classes = checkpoint.get("classes")
+    state = checkpoint.get("model", checkpoint)
+    if num_classes is None and isinstance(state, dict):
+        for key in ("lam2.proj.weight", "lam3.proj.weight"):
+            weight = state.get(key)
+            if isinstance(weight, torch.Tensor) and weight.ndim == 4:
+                num_classes = weight.shape[0]
+                break
+    return (1 if num_classes is None else int(num_classes)), classes
+
+
+def load_compatible_checkpoint(model, checkpoint, print_skipped=True):
+    state = (
+        checkpoint["model"]
+        if isinstance(checkpoint, dict) and "model" in checkpoint
+        else checkpoint
+    )
+    compatible = {}
+    skipped = []
+    model_state = model.state_dict()
+    for key, value in state.items():
+        if key in model_state and model_state[key].shape == value.shape:
+            compatible[key] = value
+        else:
+            skipped.append(key)
+    result = model.load_state_dict(compatible, strict=False)
+    if print_skipped:
+        print(f"[checkpoint] skipped mismatched keys: {skipped}")
+    return result

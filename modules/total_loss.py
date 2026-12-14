@@ -130,7 +130,44 @@ LOSSES = {
     "dice_bce":   lambda **kw: LogitsLoss(CombinedLoss(**kw)),
     "dice_focal": lambda **kw: LogitsLoss(FocalDiceLoss(**kw)),
     "tversky_focal": lambda **kw: LogitsLoss(FocalTverskyLoss(**kw)),
+    "ce_dice": lambda **kw: MulticlassCEDiceLoss(**kw),
 }
+
+class MulticlassCEDiceLoss(nn.Module):
+    def __init__(self, class_weights=None, ignore_index=255, dice_weight=1.0,
+                 dice_mode="present"):
+        super().__init__()
+        self.dice_mode = dice_mode
+        weight = None
+        if class_weights is not None:
+            weight = torch.as_tensor(class_weights, dtype=torch.float32)
+        self.register_buffer("class_weights", weight)
+        self.ce = nn.CrossEntropyLoss(weight=self.class_weights, ignore_index=ignore_index)
+        self.dice_weight = dice_weight
+
+    def forward(self, logits, target):
+        target = target.squeeze(1) if target.ndim == 4 else target
+        ce = self.ce(logits, target.long())
+        prob = torch.softmax(logits.float(), dim=1)
+        valid = target != 255
+        present = torch.unique(target[valid])
+        if self.dice_mode == "all":
+            dice_ids = torch.arange(1, logits.shape[1], device=target.device)
+        else:
+            dice_ids = present[(present > 0) & (present < logits.shape[1])]
+        if dice_ids.numel() == 0:
+            dice = logits.sum() * 0.0
+        else:
+            dice_values = []
+            for cls in dice_ids:
+                cls_id = int(cls.item())
+                gt = (target == cls_id).float()
+                pred = prob[:, cls_id]
+                intersection = (pred * gt).sum(dim=(1, 2))
+                denom = pred.sum(dim=(1, 2)) + gt.sum(dim=(1, 2))
+                dice_values.append((1.0 - (2.0 * intersection + 1e-7) / (denom + 1e-7)).mean())
+            dice = torch.stack(dice_values).mean()
+        return ce + self.dice_weight * dice
 
 def build_loss(name, **kwargs):
     if name not in LOSSES:

@@ -5,6 +5,10 @@ import random
 from data.prepare import ensure_prepared
 
 
+def get_dataset_config(name, yaml_path="datasets.yaml"):
+    return yaml.safe_load(open(yaml_path, encoding="utf-8"))[name]
+
+
 def get_pairs(name, split, yaml_path="datasets.yaml", data_root=None):
     cfg = yaml.safe_load(open(yaml_path))[name]
     root_cfg = Path(cfg["root"])
@@ -27,7 +31,15 @@ def get_pairs(name, split, yaml_path="datasets.yaml", data_root=None):
         img_dir = base / cfg["img_dir"][split]
         mask_dir = base / cfg["mask_dir"][split]
         if cfg.get("prepare"):                           # convert on first use
-            mask_dir = ensure_prepared(base, img_dir, mask_dir, cfg["prepare"], split)
+            mask_dir = ensure_prepared(
+                base, img_dir, mask_dir, cfg["prepare"], split,
+                classes=cfg.get("classes"),
+                category_map=cfg.get("category_map"),
+            )
+            if cfg.get("classes") and cfg["prepare"].get("label_dir"):
+                prepared_labels = base / cfg["prepare"]["label_dir"].format(split=split)
+                if prepared_labels.is_dir():
+                    mask_dir = prepared_labels
         for img_p in sorted(img_dir.iterdir()):
             mask_p = mask_dir / (img_p.stem + cfg["mask_ext"])
             if mask_p.exists():
